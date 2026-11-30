@@ -962,6 +962,8 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 			PublicKeyEndpoint:          pp.PublicKeyEndpoint,
 			CertificateEndpoint:        pp.CertificateEndpoint,
 			MaximumCertificateLifetime: pp.MaximumCertificateLifetime,
+			GroupPrincipals:            pp.GroupPrincipals,
+			GroupsForEmail:             aclMatcher.groupsForEmail,
 			TPM:                        p.tpm,
 			Store:                      p.store,
 			EventRecorder:              er,

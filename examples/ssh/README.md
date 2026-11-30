@@ -32,6 +32,58 @@ backends:
       - bob@example.com
 ```
 
+### Group principals
+
+By default, a certificate has one principal: the user's email address. With `groupPrincipals`, users who are members of
+the listed groups also get the group names, with the `group:` prefix, as principals. This lets SSH servers grant access
+to a whole group instead of listing every user.
+
+Membership includes nested groups and `@domain` members. A group with an `@example.com` member gives its principal to
+every user with an `example.com` email address.
+
+The `group:` prefix ensures that a group principal can't match a local account name, since a colon can't appear in a
+unix username. Certificates are never issued to users whose email address starts with `group:`.
+
+```yaml
+groups:
+- name: ssh-users
+  members:
+  - email: alice@example.com
+  - email: bob@example.com
+
+sshCertificateAuthorities:
+- name: "EXAMPLE SSH CA"
+  keyType: ed25519
+  publicKeyEndpoint: https://ssh.example.com/ca
+  certificateEndpoint: https://ssh.example.com/cert
+  maximumCertificateLifetime: 24h
+  groupPrincipals:
+  - ssh-users
+```
+
+Alice's certificate has the principals `alice@example.com` and `group:ssh-users`. On the SSH server, use
+`AuthorizedPrincipalsFile` to accept the group principal for a local account:
+
+```text
+# /etc/ssh/sshd_config
+TrustedUserCAKeys /etc/ssh/ca.pub
+AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
+```
+
+```text
+# /etc/ssh/auth_principals/deploy
+group:ssh-users
+```
+
+Or, in `~/.ssh/authorized_keys`:
+
+```text
+cert-authority,principals="group:ssh-users" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... EXAMPLE SSH CA
+```
+
+Group membership is checked when the certificate is issued. A user who is removed from a group keeps the group principal
+until their certificate expires. Use `maximumCertificateLifetime` to limit how long that can be.
+
 ## SSHTERM (`sshterm-server`)
 
 The SSH CA and [`sshterm-server`](https://github.com/c2FmZQ/sshterm#readme) can be served on the same hostname (`ssh.example.com`). `tlsproxy` handles TLS, SSO authentication, and the `/ca` and `/cert` SSH CA endpoints locally, while forwarding the web app and WebSocket connections to `sshterm-server`.

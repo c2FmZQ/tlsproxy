@@ -577,3 +577,61 @@ func TestRewriteRuleReservedClaim(t *testing.T) {
 		t.Errorf("Check() = %v, want nil", err)
 	}
 }
+
+func TestSSHCAGroupPrincipals(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		groups  Strings
+		wantErr string
+	}{
+		{"valid", Strings{"ssh-users", "admins"}, ""},
+		{"unknown group", Strings{"ssh-users", "nobody"}, `group "nobody" not found`},
+		{"duplicate group", Strings{"ssh-users", "ssh-users"}, `duplicate group "ssh-users"`},
+		{"space", Strings{"ssh users"}, "invalid characters"},
+		{"tab", Strings{"ssh\tusers"}, "invalid characters"},
+		{"comma", Strings{"eng,root"}, "invalid characters"},
+		{"at sign", Strings{"bob@example.com"}, "invalid characters"},
+		{"control", Strings{"ssh\x00users"}, "invalid characters"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				HTTPAddr: newPtr("localhost:0"),
+				TLSAddr:  newPtr("localhost:0"),
+				CacheDir: newPtr(t.TempDir()),
+				MaxOpen:  newPtr(100),
+				Groups: []*Group{
+					{Name: "ssh-users", Members: []*Member{{Email: "alice@example.com"}}},
+					{Name: "admins", Members: []*Member{{Email: "bob@example.com"}}},
+					{Name: "ssh users"},
+					{Name: "ssh\tusers"},
+					{Name: "eng,root"},
+					{Name: "bob@example.com"},
+					{Name: "ssh\x00users"},
+				},
+				SSHCertificateAuthorities: []*ConfigSSHCertificateAuthority{
+					{
+						Name:                "my-ssh-ca",
+						CertificateEndpoint: "https://ssh.example.com/cert",
+						GroupPrincipals:     tc.groups,
+					},
+				},
+				Backends: []*Backend{
+					{
+						ServerNames: Strings{"ssh.example.com"},
+						Mode:        "LOCAL",
+					},
+				},
+			}
+			err := cfg.Check()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("Check() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Check() = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}

@@ -504,6 +504,7 @@ Defines a local SSH Certificate Authority:
 *   `publicKeyEndpoint`: String. URL where CA's public key is published.
 *   `certificateEndpoint`: String. URL where certificates are issued.
 *   `maximumCertificateLifetime`: Duration. Maximum certificate lifetime.
+*   `groupPrincipals`: (Optional) List of strings. Names of groups (defined in `groups`) that are added as principals, with the `group:` prefix, to the certificates of users who are members of these groups. For example, with `groupPrincipals: [ssh-users]`, a member of `ssh-users` gets `group:ssh-users` as an extra principal. Membership includes nested groups and `@domain` members. Group names can't contain whitespace, control characters, `,` or `@`. Certificates are never issued to users whose email address starts with `group:`.
 
 ### Bandwidth Limit Configuration (`BWLimit`)
 

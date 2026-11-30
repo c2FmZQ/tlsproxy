@@ -32,12 +32,14 @@ import (
 	"crypto/x509"
 	_ "embed"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,6 +88,15 @@ type Options struct {
 	// MaximumCertificateLifetime specified the maximum certificate
 	// lifetime. The default value is 1 week.
 	MaximumCertificateLifetime time.Duration `yaml:"maximumCertificateLifetime,omitempty"`
+	// GroupPrincipals is a list of group names that are added as
+	// principals to the certificates of users who are members of these
+	// groups. The principals have the "group:" prefix, e.g. a member of
+	// ssh-users gets the group:ssh-users principal. GroupsForEmail must be
+	// set when GroupPrincipals is not empty.
+	GroupPrincipals []string `yaml:"groupPrincipals,omitempty"`
+	// GroupsForEmail returns the names of the groups that the user with
+	// this email address is a member of.
+	GroupsForEmail func(email string) []string
 	// TPM is used for hardware-backed keys.
 	TPM *tpm.TPM
 	// Store is used to store the PKI manager's data.
@@ -103,6 +114,9 @@ type Options struct {
 func New(opts Options) (*SSHCA, error) {
 	if opts.Logger == nil {
 		opts.Logger = defaultLogger{}
+	}
+	if len(opts.GroupPrincipals) > 0 && opts.GroupsForEmail == nil {
+		return nil, errors.New("GroupsForEmail must be set when GroupPrincipals is not empty")
 	}
 	ca := &SSHCA{
 		opts:   opts,
@@ -271,6 +285,37 @@ func (ca *SSHCA) ServePublicKey(w http.ResponseWriter, req *http.Request) {
 	w.Write(out)
 }
 
+// GroupPrincipalPrefix is the prefix of group principals. A colon can't
+// appear in a unix username. So, a group principal can't match a local
+// account name.
+const GroupPrincipalPrefix = "group:"
+
+// principals returns the list of principals to include in the certificate of
+// the user with this email address. It returns false if a certificate should
+// not be issued to this user.
+func (ca *SSHCA) principals(email string) ([]string, bool) {
+	// The email address is itself a principal. It must not look like a
+	// group principal.
+	if strings.HasPrefix(email, GroupPrincipalPrefix) {
+		return nil, false
+	}
+	principals := []string{email}
+	if len(ca.opts.GroupPrincipals) == 0 {
+		return principals, true
+	}
+	var groups []string
+	for _, g := range ca.opts.GroupsForEmail(email) {
+		if slices.Contains(ca.opts.GroupPrincipals, g) && !slices.Contains(groups, g) {
+			groups = append(groups, g)
+		}
+	}
+	slices.Sort(groups)
+	for _, g := range groups {
+		principals = append(principals, GroupPrincipalPrefix+g)
+	}
+	return principals, true
+}
+
 func (ca *SSHCA) ServeCertificate(w http.ResponseWriter, req *http.Request) {
 	// Don't hold the lock while reading the request.
 	ca.mu.Lock()
@@ -290,19 +335,27 @@ func (ca *SSHCA) ServeCertificate(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
+	principals, ok := ca.principals(email)
+	if !ok {
+		ca.opts.Logger.Errorf("ERR email %q has the group principal prefix", email)
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
 
 	if req.Method == http.MethodGet || req.Method == http.MethodHead {
 		w.Header().Set("cache-control", "private")
 		w.Header().Set("content-type", "text/html")
 
 		data := struct {
-			Email string
-			Name  string
-			CA    string
+			Email      string
+			Principals []string
+			Name       string
+			CA         string
 		}{
-			Email: email,
-			Name:  ca.opts.Name,
-			CA:    string(ssh.MarshalAuthorizedKey(signer.PublicKey())),
+			Email:      email,
+			Principals: principals,
+			Name:       ca.opts.Name,
+			CA:         string(ssh.MarshalAuthorizedKey(signer.PublicKey())),
 		}
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline' 'self'; script-src 'unsafe-inline' 'self'; frame-ancestors 'none'")
@@ -401,7 +454,7 @@ func (ca *SSHCA) ServeCertificate(w http.ResponseWriter, req *http.Request) {
 		Serial:          binary.BigEndian.Uint64(rnd),
 		CertType:        ssh.UserCert,
 		KeyId:           email,
-		ValidPrincipals: []string{email},
+		ValidPrincipals: principals,
 		ValidAfter:      uint64(now.Add(-5 * time.Minute).Unix()),
 		ValidBefore:     uint64(now.Add(ttl).Unix()),
 		Permissions: ssh.Permissions{

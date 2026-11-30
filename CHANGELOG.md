@@ -1,5 +1,17 @@
 # TLSPROXY Release Notes
 
+## next
+
+### :star2: New features
+
+* SSH certificate authorities have a new `groupPrincipals` option. Users who are members of the listed groups get the
+  group names, with the `group:` prefix, as extra principals in their certificates, e.g. a member of `ssh-users` gets
+  `group:ssh-users` as a principal.
+
+### :wrench: Misc
+
+* SSH certificate authorities no longer issue certificates to users whose email address starts with `group:`.
+
 ## v0.27.0
 
 ### :warning: Breaking changes
