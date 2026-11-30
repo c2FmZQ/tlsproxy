@@ -44,6 +44,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/c2FmZQ/ech"
 	"golang.org/x/time/rate"
@@ -741,6 +742,14 @@ type ConfigSSHCertificateAuthority struct {
 	// MaximumCertificateLifetime specified the maximum certificate
 	// lifetime. The default value is 1 week.
 	MaximumCertificateLifetime time.Duration `yaml:"maximumCertificateLifetime,omitempty"`
+	// GroupPrincipals is a list of group names that are added as
+	// principals to the certificates of users who are members of these
+	// groups. The principals have the "group:" prefix, e.g. a user who is
+	// a member of "ssh-users" gets "group:ssh-users" as an extra
+	// principal. The groups must be defined in Config.Groups, and their
+	// names can't contain whitespace, control characters, ',' or '@'.
+	// Membership includes nested groups and "@domain" members.
+	GroupPrincipals Strings `yaml:"groupPrincipals,omitempty"`
 }
 
 // SSORule represents a path matching rule for SSO enforcement.
@@ -1293,6 +1302,21 @@ func (cfg *Config) Check() error {
 			return fmt.Errorf("sshCertificateAuthorities[%d].Name: duplicate name %q", i, p.Name)
 		}
 		sshCAs[p.Name] = true
+		seenGroups := make(map[string]bool)
+		for j, g := range p.GroupPrincipals {
+			if !groups[g] {
+				return fmt.Errorf("sshCertificateAuthorities[%d].GroupPrincipals[%d]: group %q not found", i, j, g)
+			}
+			if strings.ContainsFunc(g, func(r rune) bool {
+				return unicode.IsSpace(r) || unicode.IsControl(r) || r == ',' || r == '@'
+			}) {
+				return fmt.Errorf("sshCertificateAuthorities[%d].GroupPrincipals[%d]: group name %q contains invalid characters", i, j, g)
+			}
+			if seenGroups[g] {
+				return fmt.Errorf("sshCertificateAuthorities[%d].GroupPrincipals[%d]: duplicate group %q", i, j, g)
+			}
+			seenGroups[g] = true
+		}
 		if p.CertificateEndpoint != "" {
 			host, _, _, err := hostAndPath(p.CertificateEndpoint)
 			if err != nil {

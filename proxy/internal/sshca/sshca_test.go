@@ -32,6 +32,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -289,6 +291,108 @@ func TestCertificateSlowRequest(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("ServeCertificate is blocked by another request")
+	}
+}
+
+func TestGroupPrincipals(t *testing.T) {
+	dir := t.TempDir()
+	mk, err := crypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("crypto.CreateMasterKey: %v", err)
+	}
+	groups := map[string][]string{
+		"alice@example.com": {"admins", "other", "ssh-users"},
+		"bob@example.com":   {"other"},
+	}
+	opts := Options{
+		Name:                "sshca-test",
+		CertificateEndpoint: "https://ssh.example.com/cert",
+		Store:               storage.New(dir, mk),
+		GroupPrincipals:     []string{"ssh-users", "admins"},
+		GroupsForEmail:      func(email string) []string { return groups[email] },
+	}
+	if _, err := New(Options{Name: "x", Store: opts.Store, GroupPrincipals: opts.GroupPrincipals}); err == nil {
+		t.Error("New() without GroupsForEmail succeeded unexpectedly")
+	}
+	m, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+
+	for _, tc := range []struct {
+		email          string
+		wantCode       int
+		wantPrincipals []string
+	}{
+		{"alice@example.com", http.StatusOK, []string{"alice@example.com", "group:admins", "group:ssh-users"}},
+		{"bob@example.com", http.StatusOK, []string{"bob@example.com"}},
+		{"carol@example.com", http.StatusOK, []string{"carol@example.com"}},
+		{"ssh-users", http.StatusOK, []string{"ssh-users"}},
+		{"group:ssh-users", http.StatusForbidden, nil},
+		{"group:", http.StatusForbidden, nil},
+	} {
+		req := httptest.NewRequest("POST", "https://example.com/cert", bytes.NewReader(ssh.MarshalAuthorizedKey(sshPub)))
+		req.Header.Set("content-type", "text/plain")
+		req = req.WithContext(fromctx.WithClaims(req.Context(), jwt.MapClaims{"email": tc.email}))
+		w := httptest.NewRecorder()
+		m.ServeCertificate(w, req)
+		if got, want := w.Code, tc.wantCode; got != want {
+			t.Errorf("%s: POST ServeCertificate = %d, want %d", tc.email, got, want)
+			continue
+		}
+
+		// The GET page shows the same principals.
+		getReq := httptest.NewRequest("GET", "https://example.com/cert", nil)
+		getReq = getReq.WithContext(fromctx.WithClaims(getReq.Context(), jwt.MapClaims{"email": tc.email}))
+		getW := httptest.NewRecorder()
+		m.ServeCertificate(getW, getReq)
+		if got, want := getW.Code, tc.wantCode; got != want {
+			t.Errorf("%s: GET ServeCertificate = %d, want %d", tc.email, got, want)
+		}
+		if tc.wantCode != http.StatusOK {
+			continue
+		}
+		var parts []string
+		for _, p := range tc.wantPrincipals {
+			parts = append(parts, "<b>"+p+"</b>")
+		}
+		if want := "[" + strings.Join(parts, ", ") + "]"; !strings.Contains(getW.Body.String(), want) {
+			t.Errorf("%s: GET body doesn't contain %q", tc.email, want)
+		}
+
+		c, _, _, _, err := ssh.ParseAuthorizedKey(w.Body.Bytes())
+		if err != nil {
+			t.Fatalf("%s: ssh.ParseAuthorizedKey: %v", tc.email, err)
+		}
+		cert := c.(*ssh.Certificate)
+		if got, want := cert.KeyId, tc.email; got != want {
+			t.Errorf("%s: cert.KeyId = %q, want %q", tc.email, got, want)
+		}
+		if got, want := cert.ValidPrincipals, tc.wantPrincipals; !slices.Equal(got, want) {
+			t.Errorf("%s: cert.ValidPrincipals = %q, want %q", tc.email, got, want)
+		}
+	}
+}
+
+func TestGroupPrefixEmailWithoutGroupPrincipals(t *testing.T) {
+	m := newCA(t, nil)
+	for _, method := range []string{"GET", "POST"} {
+		req := httptest.NewRequest(method, "https://example.com/cert", nil)
+		req = req.WithContext(fromctx.WithClaims(req.Context(), jwt.MapClaims{"email": "group:ssh-users"}))
+		w := httptest.NewRecorder()
+		m.ServeCertificate(w, req)
+		if got, want := w.Code, http.StatusForbidden; got != want {
+			t.Errorf("%s ServeCertificate = %d, want %d", method, got, want)
+		}
 	}
 }
 
