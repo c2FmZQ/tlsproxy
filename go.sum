@@ -16,8 +16,8 @@ github.com/c2FmZQ/quic-api v0.66.0 h1:6poKeG1kqaI5mDjWhIeJeV2fnVsRVnfQEnqaecEFqU
 github.com/c2FmZQ/quic-api v0.66.0/go.mod h1:1elN+81SexPaGVZkgBUgheBoNpR5CLyU524Od8BFXtM=
 github.com/c2FmZQ/storage v0.3.4 h1:pFh3MPouwoyvSpO9fs1B3BYf1VyDjjpt+5fB/fKhvGo=
 github.com/c2FmZQ/storage v0.3.4/go.mod h1:FLqvUjqkay/cDnj645pZdO2WN98wPO/zW93KnKEU+m0=
-github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261125155617-3535396d29cb h1:CA/4hAjcI/dQcYQIclVWGpIygUHz3frdsMPgR/hDLGY=
-github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261125155617-3535396d29cb/go.mod h1:WfdfzY1e35KBYAAZqBsrQYPl5xi9xBvXcvvwFt2I2Vc=
+github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261202163532-f07e0cb915fc h1:YszYqGB0ZByc511KVu+YWFejIKf9LBiWabLJWuKKIro=
+github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261202163532-f07e0cb915fc/go.mod h1:WfdfzY1e35KBYAAZqBsrQYPl5xi9xBvXcvvwFt2I2Vc=
 github.com/c2FmZQ/tpm v0.6.0 h1:yyCB3gikpaQAXNZl6mHzNn1+Jg5i1DvxzVTwsM6mggU=
 github.com/c2FmZQ/tpm v0.6.0/go.mod h1:GREbgaoxMdtsUrK6pf8j5HxfEWdxNP+rWS0lVkUZJT8=
 github.com/c2FmZQ/webauthn v0.1.0 h1:Eg3YiQk+/gH2T1jPyw/hlaVK4WxLYhqTDdBwe2EKq5w=
@@ -33,8 +33,8 @@ github.com/fxamacker/cbor/v2 v2.10.0 h1:HVF3T5vYwLqO81ebPirWEPNv2SMrUMD3HLnKgEr6
 github.com/fxamacker/cbor/v2 v2.10.0/go.mod h1:uSwlToFuT9BZAKRxxVm3qQC8DR4tlWl7D6pf20iRYH4=
 github.com/go-test/deep v1.1.0 h1:WOcxcdHcvdgThNXjw0t76K42FXTU7HpNQWHpA2HHNlg=
 github.com/go-test/deep v1.1.0/go.mod h1:5C2ZWiW0ErCdrYzpqxLbTX7MG14M9iiw8DgHncVwcsE=
-github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
-github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
+github.com/golang-jwt/jwt/v5 v5.4.0 h1:jJN4zDEjOuLrf58D7fEGYMrWDiGczMt+IavHmCc8lvM=
+github.com/golang-jwt/jwt/v5 v5.4.0/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/google/go-configfs-tsm v0.3.3 h1:8mrlZLYrFFxyc8PFpT1piBUFDEYBVsBjAkFCwqQ2f9Y=
 github.com/google/go-configfs-tsm v0.3.3/go.mod h1:in2lmJDGaYEiPOJY4vlq4lGXjkR/GcxN1k7o5oR2qn0=
 github.com/google/go-sev-guest v0.14.0 h1:dCb4F3YrHTtrDX3cYIPTifEDz7XagZmXQioxRBW4wOo=

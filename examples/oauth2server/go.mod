@@ -3,8 +3,8 @@ module github.com/c2FmZQ/tlsproxy/example/oauth2server
 go 1.27.0
 
 require (
-	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261125155617-3535396d29cb
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261202163532-f07e0cb915fc
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	golang.org/x/oauth2 v0.38.0
 )
 

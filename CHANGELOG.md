@@ -10,6 +10,9 @@
 
 ### :wrench: Misc
 
+* Update go dependencies:
+  * upgraded github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261125155617-3535396d29cb => v0.0.0-20261202163532-f07e0cb915fc
+  * upgraded github.com/golang-jwt/jwt/v5 v5.3.1 => v5.4.0
 * SSH certificate authorities no longer issue certificates to users whose email address starts with `group:`.
 
 ## v0.27.0
