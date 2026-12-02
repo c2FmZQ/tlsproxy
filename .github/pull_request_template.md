@@ -8,6 +8,7 @@ _Describe what the change does, why it does it, how it does it, etc._
 * [ ] Feature improvement
 * [ ] Bug fix
 * [ ] Documentation
+* [ ] Dependency update
 * [ ] Cleanup / refactoring
 * [ ] Other (please explain)
 
