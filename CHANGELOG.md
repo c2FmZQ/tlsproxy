@@ -1,6 +1,6 @@
 # TLSPROXY Release Notes
 
-## next
+## v0.28.0
 
 ### :star2: New features
 
