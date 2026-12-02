@@ -154,7 +154,7 @@ jobs:
       uses: docker/metadata-action@96383f45573cb7f253c731d3b3ab81c87ef81934
       with:
         images: c2fmzq/tlsproxy
-        flavor: ${{ (contains(github.ref, '+') || contains(github.ref, '-')) && 'latest=false' || 'latest=auto' }}
+        flavor: ${{ contains(github.ref, '-') && 'latest=false' || 'latest=auto' }}
 
     - name: Build and push docker image
       # https://github.com/docker/build-push-action/releases/tag/v5.1.0
