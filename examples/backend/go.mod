@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/blend/go-sdk v1.20240719.1
 	github.com/c2FmZQ/tlsproxy v0.26.8
-	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261125155617-3535396d29cb
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261202163532-f07e0cb915fc
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/hashicorp/go-retryablehttp v0.7.8
 	github.com/quic-go/quic-go v0.66.0
 )
