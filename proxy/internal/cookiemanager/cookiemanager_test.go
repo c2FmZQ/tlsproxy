@@ -82,12 +82,29 @@ func TestCookies(t *testing.T) {
 	}
 
 	recorder = httptest.NewRecorder()
-	if err := cm.SetIDTokenCookie(recorder, req, claims, nil); err != nil {
+	if err := cm.SetIDTokenCookie(recorder, req, claims, nil, ""); err != nil {
 		t.Fatalf("cookie not set: %v", err)
 	}
 	cookies()
-	if err := cm.ValidateIDTokenCookie(req, tok); err != nil {
+	if err := cm.ValidateIDTokenCookie(req, tok, ""); err != nil {
 		t.Fatalf("ValidateIDTokenCookie: %v", err)
+	}
+	if err := cm.ValidateIDTokenCookie(req, tok, "ES256"); err != nil {
+		t.Fatalf("ValidateIDTokenCookie(ES256): %v", err)
+	}
+	// When the algorithm changes, the cookie is no longer valid, and it
+	// gets replaced.
+	if err := cm.ValidateIDTokenCookie(req, tok, "ES384"); err == nil {
+		t.Fatal("ValidateIDTokenCookie(ES384) succeeded with an ES256 token, want error")
+	}
+	recorder = httptest.NewRecorder()
+	if err := cm.SetIDTokenCookie(recorder, req, claims, nil, "ES384"); err != nil {
+		t.Fatalf("cookie not set: %v", err)
+	}
+	req.Header.Del("Cookie")
+	cookies()
+	if err := cm.ValidateIDTokenCookie(req, tok, "ES384"); err != nil {
+		t.Fatalf("ValidateIDTokenCookie(ES384): %v", err)
 	}
 }
 

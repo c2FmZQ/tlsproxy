@@ -1,5 +1,23 @@
 # TLSPROXY Release Notes
 
+## next
+
+### :star2: New features
+
+* The default signature key type changes from ECDSA P-256 to ECDSA P-384 for new PKI and SSH certificate authorities.
+  Existing CAs keep their keys.
+* PKI certificate authorities can have multiple keys. When `keyType` changes, a new CA key and certificate are
+  created, and new certificates are signed with them. The existing keys are kept: the certificates that they issued
+  remain valid, and can still be revoked and checked with OCSP and CRLs. Certificates signed by a key other than the
+  CA's first key have `?keyType=<type>` appended to their CA certificate and CRL URLs. When `keyType` isn't set, the
+  type of the CA's existing key is used.
+* The PKI certificate management page selects ECDSA P-384 by default for new keys.
+* JWT signing keys now include ECDSA P-384 keys (`ES384`), in addition to the existing keys. With `hwBacked`, they
+  require a TPM that supports P-384.
+* New options to choose the token signing algorithms of each backend: `sso.idTokenAlgorithm` (default `ES256`),
+  `sso.localOIDCServer.idTokenAlgorithm` (default `RS256`), and `sso.localOIDCServer.accessTokenAlgorithm` (default
+  `ES256`). Valid values are `ES256`, `ES384`, `RS256`, and `EdDSA` (not with `hwBacked`).
+
 ## v0.28.0
 
 ### :star2: New features

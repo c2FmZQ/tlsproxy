@@ -24,6 +24,8 @@
 package tokenmanager
 
 import (
+	"crypto/x509"
+	"slices"
 	"testing"
 	"time"
 
@@ -174,4 +176,120 @@ func TestTokenManagerHMACRaceAndMissingKey(t *testing.T) {
 		_ = tm.HMAC([]byte("test"))
 	}
 	<-done
+}
+
+func TestTokenManagerAlgorithms(t *testing.T) {
+	rwc, err := simulator.Get()
+	if err != nil {
+		t.Fatalf("simulator.Get: %v", err)
+	}
+	tpmSim, err := tpm.New(tpm.WithTPM(rwc))
+	if err != nil {
+		t.Fatalf("tpm.New: %v", err)
+	}
+	defer tpmSim.Close()
+
+	for _, tc := range []struct {
+		name string
+		tpm  *tpm.TPM
+	}{
+		{"Without TPM", nil},
+		{"With TPM", tpmSim},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mk, err := crypto.CreateAESMasterKeyForTest()
+			if err != nil {
+				t.Fatalf("crypto.CreateMasterKey: %v", err)
+			}
+			store := storage.New(t.TempDir(), mk)
+			tm, err := New(store, tc.tpm, nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			for _, alg := range SigningAlgorithms {
+				if alg == "EdDSA" && tc.tpm != nil {
+					continue
+				}
+				tok, err := tm.CreateToken(jwt.MapClaims{"sub": "test"}, alg)
+				if err != nil {
+					t.Fatalf("CreateToken(%q): %v", alg, err)
+				}
+				parsed, err := tm.ValidateToken(tok)
+				if err != nil {
+					t.Fatalf("ValidateToken(%q): %v", alg, err)
+				}
+				if got := parsed.Method.Alg(); got != alg {
+					t.Errorf("alg = %q, want %q", got, alg)
+				}
+			}
+		})
+	}
+}
+
+func TestTokenManagerAddsP384Key(t *testing.T) {
+	mk, err := crypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("crypto.CreateMasterKey: %v", err)
+	}
+	store := storage.New(t.TempDir(), mk)
+	tm, err := New(store, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	es256, err := tm.CreateToken(jwt.MapClaims{"sub": "test"}, "ES256")
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	// Remove the P-384 keys, like in the data of older versions.
+	var keys tokenKeys
+	commit, err := store.OpenForUpdate(tokenKeyFile, &keys)
+	if err != nil {
+		t.Fatalf("OpenForUpdate: %v", err)
+	}
+	var oldIDs []string
+	keys.Keys = slices.DeleteFunc(keys.Keys, func(k *tokenKey) bool {
+		pk, err := x509.ParsePKCS8PrivateKey(k.Key)
+		if err != nil {
+			t.Fatalf("ParsePKCS8PrivateKey: %v", err)
+		}
+		k.privKey = pk.(privateKey)
+		return isP384Key(k)
+	})
+	for _, k := range keys.Keys {
+		oldIDs = append(oldIDs, k.ID)
+	}
+	if err := commit(true, nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if len(oldIDs) != 3 {
+		t.Fatalf("len(oldIDs) = %d, want 3", len(oldIDs))
+	}
+
+	tm2, err := New(store, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var newIDs []string
+	for _, k := range tm2.keys.Keys {
+		newIDs = append(newIDs, k.ID)
+	}
+	if len(newIDs) != 4 || !slices.Equal(newIDs[:3], oldIDs) || !isP384Key(tm2.keys.Keys[3]) {
+		t.Errorf("keys = %v, want %v + a P-384 key", newIDs, oldIDs)
+	}
+	if _, err := tm2.ValidateToken(es256); err != nil {
+		t.Errorf("ValidateToken(ES256): %v", err)
+	}
+	if _, err := tm2.CreateToken(jwt.MapClaims{"sub": "test"}, "ES384"); err != nil {
+		t.Errorf("CreateToken(ES384): %v", err)
+	}
+
+	// A restart doesn't add another key.
+	tm3, err := New(store, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := len(tm3.keys.Keys); got != 4 {
+		t.Errorf("len(keys) = %d, want 4", got)
+	}
 }

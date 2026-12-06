@@ -285,7 +285,7 @@ func (s *ProviderServer) ServeDeviceVerification(w http.ResponseWriter, req *htt
 
 	s.applyRewriteRules(s.opts.RewriteRules, userClaims, claims)
 
-	tok, err := s.opts.CookieManager.MintToken(claims, ttl, cookiemanager.AudienceForToken(req), "ES256")
+	tok, err := s.opts.CookieManager.MintToken(claims, ttl, cookiemanager.AudienceForToken(req), s.opts.AccessTokenAlgorithm)
 	if err != nil {
 		s.opts.Logger.Errorf("ERR MintToken: %v", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)

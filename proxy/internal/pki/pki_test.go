@@ -454,7 +454,7 @@ func newCACertForTest(t *testing.T, m *PKIManager, ku x509.KeyUsage, skid []byte
 	}
 	h := sha256.Sum256(raw)
 	c := &certificate{SHA256: bytesToHex(h[:]), SerialNumber: bytesToHex(big.NewInt(serial).Bytes()), Raw: raw}
-	m.db.CACert = c
+	m.db.keys[0].CACert = c
 	m.db.IssuedCerts = append(m.db.IssuedCerts, c)
 	if err := commit(true, &err); err != nil {
 		t.Fatalf("commit: %v", err)

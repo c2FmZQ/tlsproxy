@@ -1,0 +1,334 @@
+// MIT License
+//
+// Copyright (c) 2023 TTBT Enterprises LLC
+// Copyright (c) 2023 Robin Thellend <rthellend@rthellend.com>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package pki
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"testing"
+
+	"github.com/c2FmZQ/storage"
+	"github.com/c2FmZQ/storage/crypto"
+	"golang.org/x/crypto/ocsp"
+)
+
+func newPKIWithKeyType(t *testing.T, store *storage.Storage, keyType string) *PKIManager {
+	t.Helper()
+	m, err := New(Options{
+		Name:                  "pki-test",
+		KeyType:               keyType,
+		Endpoint:              "https://pki.example.com",
+		IssuingCertificateURL: []string{"https://pki.example.com/ca.pem"},
+		CRLDistributionPoints: []string{"https://pki.example.com/crl.pem"},
+		OCSPServer:            []string{"https://pki.example.com/ocsp"},
+		Store:                 store,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return m
+}
+
+func issueTestCert(t *testing.T, m *PKIManager) *x509.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "leaf"},
+	}, key)
+	if err != nil {
+		t.Fatalf("CreateCertificateRequest: %v", err)
+	}
+	cr, err := m.ValidateCertificateRequest(csr)
+	if err != nil {
+		t.Fatalf("ValidateCertificateRequest: %v", err)
+	}
+	raw, err := m.IssueCertificate(cr)
+	if err != nil {
+		t.Fatalf("IssueCertificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(raw)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	return cert
+}
+
+func ocspStatus(t *testing.T, m *PKIManager, cert, issuer *x509.Certificate) int {
+	t.Helper()
+	reqRaw, err := ocsp.CreateRequest(cert, issuer, nil)
+	if err != nil {
+		t.Fatalf("ocsp.CreateRequest: %v", err)
+	}
+	req, err := ocsp.ParseRequest(reqRaw)
+	if err != nil {
+		t.Fatalf("ocsp.ParseRequest: %v", err)
+	}
+	respRaw, err := m.OCSPResponse(req)
+	if err != nil {
+		t.Fatalf("OCSPResponse: %v", err)
+	}
+	resp, err := ocsp.ParseResponseForCert(respRaw, cert, issuer)
+	if err != nil {
+		t.Fatalf("ocsp.ParseResponseForCert: %v", err)
+	}
+	return resp.Status
+}
+
+func fetchCRL(t *testing.T, m *PKIManager, target string) *x509.RevocationList {
+	t.Helper()
+	w := httptest.NewRecorder()
+	m.ServeCRL(w, httptest.NewRequest(http.MethodGet, target, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("ServeCRL(%s) = %d", target, w.Code)
+	}
+	rl, err := x509.ParseRevocationList(w.Body.Bytes())
+	if err != nil {
+		t.Fatalf("ParseRevocationList: %v", err)
+	}
+	return rl
+}
+
+func crlHasSerial(rl *x509.RevocationList, cert *x509.Certificate) bool {
+	return slices.ContainsFunc(rl.RevokedCertificateEntries, func(e x509.RevocationListEntry) bool {
+		return e.SerialNumber.Cmp(cert.SerialNumber) == 0
+	})
+}
+
+func TestDefaultKeyType(t *testing.T) {
+	m := newPKI(t, nil)
+	ca, err := m.CACert()
+	if err != nil {
+		t.Fatalf("CACert: %v", err)
+	}
+	if got, want := keyTypeOf(ca.PublicKey), "ecdsa-p384"; got != want {
+		t.Errorf("key type = %q, want %q", got, want)
+	}
+}
+
+func TestKeyTypeChange(t *testing.T) {
+	mk, err := crypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("crypto.CreateMasterKey: %v", err)
+	}
+	store := storage.New(t.TempDir(), mk)
+
+	// A CA that was created with a P-256 key.
+	m1 := newPKIWithKeyType(t, store, "ecdsa-p256")
+	ca1, err := m1.CACert()
+	if err != nil {
+		t.Fatalf("CACert: %v", err)
+	}
+	if got, want := keyTypeOf(ca1.PublicKey), "ecdsa-p256"; got != want {
+		t.Fatalf("key type = %q, want %q", got, want)
+	}
+	leaf1 := issueTestCert(t, m1)
+	if err := leaf1.CheckSignatureFrom(ca1); err != nil {
+		t.Fatalf("leaf1.CheckSignatureFrom(ca1): %v", err)
+	}
+	if want := []string{"https://pki.example.com/crl.pem"}; !slices.Equal(leaf1.CRLDistributionPoints, want) {
+		t.Errorf("leaf1.CRLDistributionPoints = %v, want %v", leaf1.CRLDistributionPoints, want)
+	}
+
+	// Without a key type, the existing key is used, even though the
+	// default for new CAs is ecdsa-p384.
+	m2 := newPKIWithKeyType(t, store, "")
+	if ca, err := m2.CACert(); err != nil || !ca.Equal(ca1) {
+		t.Fatalf("CACert = %v, %v, want ca1", ca, err)
+	}
+	if cas, err := m2.CACerts(); err != nil || len(cas) != 1 {
+		t.Fatalf("CACerts = %d, %v, want 1", len(cas), err)
+	}
+
+	// The key type changes to P-384.
+	m3 := newPKIWithKeyType(t, store, "ecdsa-p384")
+	ca3, err := m3.CACert()
+	if err != nil {
+		t.Fatalf("CACert: %v", err)
+	}
+	if got, want := keyTypeOf(ca3.PublicKey), "ecdsa-p384"; got != want {
+		t.Fatalf("key type = %q, want %q", got, want)
+	}
+	cas, err := m3.CACerts()
+	if err != nil {
+		t.Fatalf("CACerts: %v", err)
+	}
+	if len(cas) != 2 || !cas[0].Equal(ca1) || !cas[1].Equal(ca3) {
+		t.Fatalf("CACerts = %v, want [ca1 ca3]", cas)
+	}
+	// The first key stays in the legacy fields.
+	m3.mu.Lock()
+	if !bytes.Equal(m3.db.CACert.Raw, ca1.Raw) || len(m3.db.OtherKeys) != 1 {
+		t.Errorf("unexpected stored data: CACert is ca1 = %v, len(OtherKeys) = %d", bytes.Equal(m3.db.CACert.Raw, ca1.Raw), len(m3.db.OtherKeys))
+	}
+	m3.mu.Unlock()
+
+	leaf3 := issueTestCert(t, m3)
+	if err := leaf3.CheckSignatureFrom(ca3); err != nil {
+		t.Fatalf("leaf3.CheckSignatureFrom(ca3): %v", err)
+	}
+	if want := []string{"https://pki.example.com/crl.pem?keyType=ecdsa-p384"}; !slices.Equal(leaf3.CRLDistributionPoints, want) {
+		t.Errorf("leaf3.CRLDistributionPoints = %v, want %v", leaf3.CRLDistributionPoints, want)
+	}
+	if want := []string{"https://pki.example.com/ca.pem?keyType=ecdsa-p384"}; !slices.Equal(leaf3.IssuingCertificateURL, want) {
+		t.Errorf("leaf3.IssuingCertificateURL = %v, want %v", leaf3.IssuingCertificateURL, want)
+	}
+
+	// Both certificates are valid with a pool of all the CA certs.
+	roots := x509.NewCertPool()
+	for _, c := range cas {
+		roots.AddCert(c)
+	}
+	for _, leaf := range []*x509.Certificate{leaf1, leaf3} {
+		if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
+			t.Errorf("Verify(%s): %v", leaf.SerialNumber, err)
+		}
+	}
+	ids, err := m3.KeyIDs()
+	if err != nil {
+		t.Fatalf("KeyIDs: %v", err)
+	}
+	if len(ids) != 2 {
+		t.Errorf("KeyIDs = %v, want 2 ids", ids)
+	}
+
+	// The CSR of a CA key is rejected.
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, mustParseKey(t, m3, 0))
+	if err != nil {
+		t.Fatalf("CreateCertificateRequest: %v", err)
+	}
+	if _, err := m3.ValidateCertificateRequest(csr); err == nil {
+		t.Error("ValidateCertificateRequest(first CA key) succeeded, want error")
+	}
+
+	// OCSP works for both certificates, with the right delegate.
+	if got := ocspStatus(t, m3, leaf1, ca1); got != ocsp.Good {
+		t.Errorf("OCSP(leaf1) = %d, want Good", got)
+	}
+	if got := ocspStatus(t, m3, leaf3, ca3); got != ocsp.Good {
+		t.Errorf("OCSP(leaf3) = %d, want Good", got)
+	}
+
+	// Revoke both certificates. Each one is in the CRL of its key.
+	if err := m3.RevokeCertificate(leaf1.SerialNumber, RevokeReasonKeyCompromise); err != nil {
+		t.Fatalf("RevokeCertificate(leaf1): %v", err)
+	}
+	if err := m3.RevokeCertificate(leaf3.SerialNumber, RevokeReasonKeyCompromise); err != nil {
+		t.Fatalf("RevokeCertificate(leaf3): %v", err)
+	}
+	if got := ocspStatus(t, m3, leaf1, ca1); got != ocsp.Revoked {
+		t.Errorf("OCSP(leaf1) = %d, want Revoked", got)
+	}
+	if got := ocspStatus(t, m3, leaf3, ca3); got != ocsp.Revoked {
+		t.Errorf("OCSP(leaf3) = %d, want Revoked", got)
+	}
+
+	crl1 := fetchCRL(t, m3, "https://pki.example.com/crl")
+	if err := crl1.CheckSignatureFrom(ca1); err != nil {
+		t.Errorf("crl1.CheckSignatureFrom(ca1): %v", err)
+	}
+	if !crlHasSerial(crl1, leaf1) || crlHasSerial(crl1, leaf3) {
+		t.Errorf("crl1 has leaf1 = %v (want true), leaf3 = %v (want false)", crlHasSerial(crl1, leaf1), crlHasSerial(crl1, leaf3))
+	}
+	crl3 := fetchCRL(t, m3, "https://pki.example.com/crl?keyType=ecdsa-p384")
+	if err := crl3.CheckSignatureFrom(ca3); err != nil {
+		t.Errorf("crl3.CheckSignatureFrom(ca3): %v", err)
+	}
+	if crlHasSerial(crl3, leaf1) || !crlHasSerial(crl3, leaf3) {
+		t.Errorf("crl3 has leaf1 = %v (want false), leaf3 = %v (want true)", crlHasSerial(crl3, leaf1), crlHasSerial(crl3, leaf3))
+	}
+	if crl3.Number.Cmp(crl1.Number) <= 0 {
+		t.Errorf("crl3.Number = %v, crl1.Number = %v, want increasing", crl3.Number, crl1.Number)
+	}
+
+	w := httptest.NewRecorder()
+	m3.ServeCRL(w, httptest.NewRequest(http.MethodGet, "https://pki.example.com/crl?keyType=rsa-2048", nil))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("ServeCRL(rsa-2048) = %d, want 404", w.Code)
+	}
+
+	// The CA cert endpoint returns all the CA certs, or only the one
+	// that's requested.
+	for _, tc := range []struct {
+		target string
+		want   []*x509.Certificate
+	}{
+		{"https://pki.example.com/ca", []*x509.Certificate{ca1, ca3}},
+		{"https://pki.example.com/ca?keyType=ecdsa-p384", []*x509.Certificate{ca3}},
+		{"https://pki.example.com/ca?keyType=ecdsa-p256", []*x509.Certificate{ca1}},
+	} {
+		w := httptest.NewRecorder()
+		m3.ServeCACert(w, httptest.NewRequest(http.MethodGet, tc.target, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("ServeCACert(%s) = %d", tc.target, w.Code)
+		}
+		certs, err := x509.ParseCertificates(w.Body.Bytes())
+		if err != nil {
+			t.Fatalf("ParseCertificates: %v", err)
+		}
+		var got []*x509.Certificate
+		for _, c := range certs {
+			if c.IsCA {
+				got = append(got, c)
+			}
+		}
+		if !slices.EqualFunc(got, tc.want, func(a, b *x509.Certificate) bool { return a.Equal(b) }) {
+			t.Errorf("ServeCACert(%s) returned %d CA certs, want %d", tc.target, len(got), len(tc.want))
+		}
+	}
+
+	// Switching back to the first key type doesn't create a new key.
+	m4 := newPKIWithKeyType(t, store, "ECDSA-P256")
+	if ca, err := m4.CACert(); err != nil || !ca.Equal(ca1) {
+		t.Fatalf("CACert = %v, %v, want ca1", ca, err)
+	}
+	if cas, err := m4.CACerts(); err != nil || len(cas) != 2 {
+		t.Fatalf("CACerts = %d, %v, want 2", len(cas), err)
+	}
+}
+
+func mustParseKey(t *testing.T, m *PKIManager, idx int) any {
+	t.Helper()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	commit, err := m.open()
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer commit(false, nil)
+	key, err := m.parseKeyBytes(m.db.keys[idx].PrivateKey)
+	if err != nil {
+		t.Fatalf("parseKeyBytes: %v", err)
+	}
+	return key
+}

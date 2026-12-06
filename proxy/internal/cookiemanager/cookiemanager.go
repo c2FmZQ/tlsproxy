@@ -49,6 +49,10 @@ const (
 
 	expiredAuthTokenLeeway = 7 * 24 * time.Hour
 	defaultTokenLifetime   = 20 * time.Hour
+
+	// DefaultIDTokenAlgorithm is the default signing algorithm of the ID
+	// tokens set by SetIDTokenCookie.
+	DefaultIDTokenAlgorithm = "ES256"
 )
 
 type CookieManager struct {
@@ -191,12 +195,17 @@ func (cm *CookieManager) IDClaims(authClaims jwt.MapClaims, groups []string) jwt
 	return claims
 }
 
-func (cm *CookieManager) SetIDTokenCookie(w http.ResponseWriter, req *http.Request, authClaims jwt.MapClaims, groups []string) error {
+// SetIDTokenCookie sets a cookie with an ID token signed with algorithm alg.
+// When alg is empty, ES256 is used.
+func (cm *CookieManager) SetIDTokenCookie(w http.ResponseWriter, req *http.Request, authClaims jwt.MapClaims, groups []string, alg string) error {
+	if alg == "" {
+		alg = DefaultIDTokenAlgorithm
+	}
 	exp, err := authClaims.GetExpirationTime()
 	if err != nil {
 		return err
 	}
-	token, err := cm.MintToken(cm.IDClaims(authClaims, groups), exp.Sub(time.Now()), AudienceForToken(req), "ES256")
+	token, err := cm.MintToken(cm.IDClaims(authClaims, groups), exp.Sub(time.Now()), AudienceForToken(req), alg)
 	if err != nil {
 		return err
 	}
@@ -382,7 +391,13 @@ func (cm *CookieManager) ValidateExpiredAuthTokenCookie(req *http.Request) (*jwt
 	return token, th, nil
 }
 
-func (cm *CookieManager) ValidateIDTokenCookie(req *http.Request, authToken *jwt.Token) error {
+// ValidateIDTokenCookie validates the ID token cookie. The token must be signed
+// with algorithm alg, so that it gets replaced when the algorithm changes. When
+// alg is empty, ES256 is expected.
+func (cm *CookieManager) ValidateIDTokenCookie(req *http.Request, authToken *jwt.Token, alg string) error {
+	if alg == "" {
+		alg = DefaultIDTokenAlgorithm
+	}
 	audience := audienceFromReq(req)
 
 	c, ok := authToken.Claims.(jwt.MapClaims)
@@ -396,6 +411,9 @@ func (cm *CookieManager) ValidateIDTokenCookie(req *http.Request, authToken *jwt
 	tok, err := cm.tm.ValidateToken(cookie.Value, jwt.WithIssuer(cm.issuer), jwt.WithAudience(audience), jwt.WithExpirationRequired())
 	if err != nil {
 		return err
+	}
+	if tok.Method.Alg() != alg {
+		return errors.New("algorithm mismatch")
 	}
 	if c2, ok := tok.Claims.(jwt.MapClaims); !ok || c2["sub"] != c["sub"] || c2["sid"] != c["sid"] {
 		return errors.New("sid mismatch")

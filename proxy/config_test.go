@@ -635,3 +635,64 @@ func TestSSHCAGroupPrincipals(t *testing.T) {
 		})
 	}
 }
+
+func TestTokenAlgorithmOptions(t *testing.T) {
+	newConfig := func(hwBacked bool, idTokenAlg, oidcIDTokenAlg, oidcAccessTokenAlg string) *Config {
+		return &Config{
+			HTTPAddr: newPtr("localhost:0"),
+			TLSAddr:  newPtr("localhost:0"),
+			CacheDir: newPtr(t.TempDir()),
+			MaxOpen:  newPtr(100),
+			HWBacked: newPtr(hwBacked),
+			OIDCProviders: []*ConfigOIDC{
+				{
+					Name:          "test-idp",
+					AuthEndpoint:  "https://idp/authorization",
+					TokenEndpoint: "https://idp/token",
+					RedirectURL:   "https://example.com/redirect",
+					ClientID:      "CLIENTID",
+					ClientSecret:  "CLIENTSECRET",
+					Domain:        "example.com",
+				},
+			},
+			Backends: []*Backend{
+				{
+					ServerNames: Strings{"example.com"},
+					Mode:        "LOCAL",
+					SSO: &BackendSSO{
+						Provider:         "test-idp",
+						GenerateIDTokens: true,
+						IDTokenAlgorithm: idTokenAlg,
+						LocalOIDCServer: &LocalOIDCServer{
+							Clients:              []*LocalOIDCClient{{ID: "foo"}},
+							IDTokenAlgorithm:     oidcIDTokenAlg,
+							AccessTokenAlgorithm: oidcAccessTokenAlg,
+						},
+					},
+				},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		hwBacked                       bool
+		idTokenAlg, oidcID, oidcAccess string
+		wantErr                        string
+	}{
+		{false, "", "", "", ""},
+		{false, "ES384", "ES384", "ES384", ""},
+		{false, "EdDSA", "RS256", "ES256", ""},
+		{true, "ES384", "RS256", "ES256", ""},
+		{false, "ES512", "", "", "SSO.IDTokenAlgorithm"},
+		{false, "", "es384", "", "LocalOIDCServer.IDTokenAlgorithm"},
+		{false, "", "", "HS256", "LocalOIDCServer.AccessTokenAlgorithm"},
+		{true, "EdDSA", "", "", "not available with hwBacked"},
+	} {
+		err := newConfig(tc.hwBacked, tc.idTokenAlg, tc.oidcID, tc.oidcAccess).Check()
+		if tc.wantErr == "" && err != nil {
+			t.Errorf("%+v: Check() = %v, want nil", tc, err)
+		}
+		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%+v: Check() = %v, want %q", tc, err, tc.wantErr)
+		}
+	}
+}
