@@ -498,7 +498,7 @@ func (tm *TokenManager) CreateToken(claims jwt.Claims, alg string) (string, erro
 		if tm.tpm != nil {
 			alg = "ES256"
 		} else {
-			alg = "EdDSA"
+			alg = "ES384"
 		}
 	}
 
