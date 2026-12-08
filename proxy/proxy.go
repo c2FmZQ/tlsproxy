@@ -324,6 +324,11 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 	if err := cfg.Check(); err != nil {
 		return err
 	}
+	if cfg.usesTokenAlgorithm("ES384") {
+		if err := p.tokenManager.EnableES384(); err != nil {
+			return fmt.Errorf("ES384: %w", err)
+		}
+	}
 	if p.cfg != nil {
 		log.Printf("INF Configuration changed")
 		p.recordEvent("config change")

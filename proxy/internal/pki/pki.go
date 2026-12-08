@@ -181,26 +181,25 @@ type PKIManager struct {
 
 type certificateAuthority struct {
 	Name string
-	// PrivateKey, CACert, DelegateKey, DelegateCerts, and RevocationLists
-	// belong to the CA's first key. They are kept here, instead of in
-	// OtherKeys, for compatibility with existing data.
+	// Keys are the CA keys. There is at most one key of each type. Keys[0]
+	// is the CA's first key. The other keys were added when the key type
+	// changed.
+	Keys        []*caKey
+	IssuedCerts []*certificate
+	CRLNumber   int64
+	Revoked     map[string]bool
+	// NumRevocations is incremented every time a cert is revoked.
+	NumRevocations int64
+
+	// Deprecated: PrivateKey, CACert, DelegateKey, DelegateCerts, and
+	// RevocationLists are the CA's key from before the CA could have
+	// multiple keys. They are moved to Keys by migrate() and not used
+	// otherwise.
 	PrivateKey      []byte
 	CACert          *certificate
 	DelegateKey     []byte
 	DelegateCerts   []*certificate
-	IssuedCerts     []*certificate
-	CRLNumber       int64
 	RevocationLists []revocationList
-	Revoked         map[string]bool
-	// NumRevocations is incremented every time a cert is revoked.
-	NumRevocations int64
-	// OtherKeys are the CA keys of other types that were added when the
-	// key type changed. There is at most one key of each type.
-	OtherKeys []*caKey
-
-	// keys are all the CA keys. keys[0] is the first key, from the fields
-	// above, followed by OtherKeys. It is set by unpack().
-	keys []*caKey
 }
 
 // caKey is one of the CA's keys, with its self-signed certificate.
@@ -239,45 +238,38 @@ func keyTypeOf(pub crypto.PublicKey) string {
 	}
 }
 
-// unpack sets ca.keys from the stored fields.
-func (ca *certificateAuthority) unpack() {
-	ca.keys = nil
-	if len(ca.PrivateKey) > 0 || ca.CACert != nil {
-		ca.keys = append(ca.keys, &caKey{
-			PrivateKey:      ca.PrivateKey,
-			CACert:          ca.CACert,
-			DelegateKey:     ca.DelegateKey,
-			DelegateCerts:   ca.DelegateCerts,
-			RevocationLists: ca.RevocationLists,
-		})
+// migrate moves the CA key from the deprecated fields to Keys, as the first
+// key. It returns true if anything changed.
+func (ca *certificateAuthority) migrate() bool {
+	if len(ca.PrivateKey) == 0 && ca.CACert == nil {
+		return false
 	}
-	ca.keys = append(ca.keys, ca.OtherKeys...)
+	k := &caKey{
+		PrivateKey:      ca.PrivateKey,
+		CACert:          ca.CACert,
+		DelegateKey:     ca.DelegateKey,
+		DelegateCerts:   ca.DelegateCerts,
+		RevocationLists: ca.RevocationLists,
+	}
+	ca.Keys = append([]*caKey{k}, ca.Keys...)
+	ca.PrivateKey = nil
+	ca.CACert = nil
+	ca.DelegateKey = nil
+	ca.DelegateCerts = nil
+	ca.RevocationLists = nil
+	return true
 }
 
-// pack sets the stored fields from ca.keys.
-func (ca *certificateAuthority) pack() {
-	if len(ca.keys) == 0 {
-		return
-	}
-	first := ca.keys[0]
-	ca.PrivateKey = first.PrivateKey
-	ca.CACert = first.CACert
-	ca.DelegateKey = first.DelegateKey
-	ca.DelegateCerts = first.DelegateCerts
-	ca.RevocationLists = first.RevocationLists
-	ca.OtherKeys = ca.keys[1:]
-}
-
-// key returns the CA key of type kt, and its index in ca.keys. When kt is
+// key returns the CA key of type kt, and its index in ca.Keys. When kt is
 // empty, it returns the first key.
 func (ca *certificateAuthority) key(kt string) (*caKey, int) {
-	if ca == nil || len(ca.keys) == 0 {
+	if ca == nil || len(ca.Keys) == 0 {
 		return nil, -1
 	}
 	if kt == "" {
-		return ca.keys[0], 0
+		return ca.Keys[0], 0
 	}
-	for i, k := range ca.keys {
+	for i, k := range ca.Keys {
 		if k.keyType() == kt {
 			return k, i
 		}
@@ -338,19 +330,11 @@ func (m *PKIManager) open() (func(commit bool, errp *error) error, error) {
 	if err != nil {
 		return nil, err
 	}
-	if m.db != nil {
-		m.db.unpack()
-	}
 	return func(doCommit bool, errp *error) error {
-		if doCommit && m.db != nil {
-			m.db.pack()
-		}
 		err := commit(doCommit, errp)
 		if m.db != nil {
-			// On rollback, the storage reloads m.db from disk.
-			m.db.unpack()
 			wipe(m.db.PrivateKey)
-			for _, k := range m.db.keys {
+			for _, k := range m.db.Keys {
 				wipe(k.PrivateKey)
 			}
 		}
@@ -405,9 +389,12 @@ func (m *PKIManager) initCA() (retErr error) {
 		}
 		changed = true
 	}
+	if m.db.migrate() {
+		changed = true
+	}
 
 	// Make sure that all the existing keys have a valid CA certificate.
-	for i, k := range m.db.keys {
+	for i, k := range m.db.Keys {
 		c, err := m.updateCACert(i, k)
 		if err != nil {
 			return err
@@ -429,11 +416,11 @@ func (m *PKIManager) initCA() (retErr error) {
 			return err
 		}
 		k := &caKey{PrivateKey: keyBytes}
-		m.db.keys = append(m.db.keys, k)
-		if _, err := m.updateCACert(len(m.db.keys)-1, k); err != nil {
+		m.db.Keys = append(m.db.Keys, k)
+		if _, err := m.updateCACert(len(m.db.Keys)-1, k); err != nil {
 			return err
 		}
-		if len(m.db.keys) > 1 {
+		if len(m.db.Keys) > 1 {
 			m.opts.Logger.Errorf("INF PKI %q: created a new %s CA key and certificate (SHA256 fingerprint %s); new certificates are signed with this key", m.opts.Name, kt, k.CACert.SHA256)
 		}
 		changed = true
@@ -628,7 +615,7 @@ func (m *PKIManager) maybeRotateDelegateCerts() error {
 		caCert  *x509.Certificate
 	}
 	var list []toRotate
-	for _, k := range m.db.keys {
+	for _, k := range m.db.Keys {
 		if !needDelegateRotation(k) {
 			continue
 		}
@@ -794,7 +781,7 @@ func (m *PKIManager) revocationList(kt string) (cert, crl []byte, retErr error) 
 		if now.After(cert.NotAfter) {
 			continue
 		}
-		if len(m.db.keys) > 1 && !issuedBy(cert, signCert) {
+		if len(m.db.Keys) > 1 && !issuedBy(cert, signCert) {
 			continue
 		}
 		rl.RevokedCertificateEntries = append(rl.RevokedCertificateEntries, x509.RevocationListEntry{
@@ -874,7 +861,7 @@ func (m *PKIManager) OCSPResponse(req *ocsp.Request) ([]byte, error) {
 	// response is signed by the current key.
 	var k *caKey
 	var caCert *x509.Certificate
-	for _, kk := range m.db.keys {
+	for _, kk := range m.db.Keys {
 		cert, err := kk.CACert.parse()
 		if err != nil {
 			return nil, err
@@ -1034,11 +1021,11 @@ func (m *PKIManager) CACerts() ([]*x509.Certificate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.db == nil || len(m.db.keys) == 0 {
+	if m.db == nil || len(m.db.Keys) == 0 {
 		return nil, errNotFound
 	}
-	out := make([]*x509.Certificate, 0, len(m.db.keys))
-	for _, k := range m.db.keys {
+	out := make([]*x509.Certificate, 0, len(m.db.Keys))
+	for _, k := range m.db.Keys {
 		cert, err := k.CACert.parse()
 		if err != nil {
 			return nil, err
@@ -1056,11 +1043,11 @@ func (m *PKIManager) KeyIDs() ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.db == nil || len(m.db.keys) == 0 {
+	if m.db == nil || len(m.db.Keys) == 0 {
 		return nil, errNotFound
 	}
 	var ids []string
-	for _, k := range m.db.keys {
+	for _, k := range m.db.Keys {
 		ca, err := k.CACert.parse()
 		if err != nil {
 			return nil, err

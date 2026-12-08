@@ -1740,6 +1740,23 @@ func validDNSNamePattern(p string) bool {
 	return true
 }
 
+// usesTokenAlgorithm returns true if alg is configured to sign tokens on any
+// backend.
+func (cfg *Config) usesTokenAlgorithm(alg string) bool {
+	for _, be := range cfg.Backends {
+		if be.SSO == nil {
+			continue
+		}
+		if be.SSO.IDTokenAlgorithm == alg {
+			return true
+		}
+		if ls := be.SSO.LocalOIDCServer; ls != nil && (ls.IDTokenAlgorithm == alg || ls.AccessTokenAlgorithm == alg) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkTokenAlgorithm returns an error if alg is not a valid algorithm to sign
 // tokens. An empty value means the default.
 func checkTokenAlgorithm(alg string, hwBacked *bool) error {

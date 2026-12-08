@@ -230,7 +230,7 @@ Each `Backend` object defines a service and its behavior:
     *   `htmlMessage`: String. HTML message displayed on permission denied screen (not escaped).
     *   `setUserIdHeader`: Boolean. Sets `x-tlsproxy-user-id` header with user's email.
     *   `generateIdTokens`: Boolean. Generates ID tokens for authenticated users.
-    *   `idTokenAlgorithm`: (Optional) String. Signing algorithm of the ID tokens generated with `generateIdTokens`: `ES256` (default), `ES384`, `RS256`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`.
+    *   `idTokenAlgorithm`: (Optional) String. Signing algorithm of the ID tokens generated with `generateIdTokens`: `ES256` (default), `ES384`, `RS256`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`, and `ES384` requires a TPM that supports ECDSA P-384.
     *   `localOIDCServer`: Object. Configures a local OpenID Provider.
 *   `exportJwks`: (Optional) String. Path to export the proxy's JSON Web Key Set.
 *   `alpnProtos`: (Optional) List of strings. ALPN protocols supported by this backend.
@@ -301,8 +301,8 @@ The paths can be prefixed using the `pathPrefix` field.
 *   `clients`: (Required) List of `LocalOIDCClient` objects. Defines the OIDC clients that are allowed to connect.
 *   `rewriteRules`: (Optional) List of `LocalOIDCRewriteRule` objects. Defines rules to rewrite claims in the ID token.
 *   `scopes`: (Optional) List of strings. A list of scopes that may be requested by clients.
-*   `idTokenAlgorithm`: (Optional) String. Signing algorithm of the ID tokens: `RS256` (default), `ES256`, `ES384`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`.
-*   `accessTokenAlgorithm`: (Optional) String. Signing algorithm of the access tokens: `ES256` (default), `ES384`, `RS256`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`.
+*   `idTokenAlgorithm`: (Optional) String. Signing algorithm of the ID tokens: `RS256` (default), `ES256`, `ES384`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`, and `ES384` requires a TPM that supports ECDSA P-384.
+*   `accessTokenAlgorithm`: (Optional) String. Signing algorithm of the access tokens: `ES256` (default), `ES384`, `RS256`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`, and `ES384` requires a TPM that supports ECDSA P-384.
 
 ##### LocalOIDCClient Object
 

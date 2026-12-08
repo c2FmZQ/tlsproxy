@@ -85,11 +85,11 @@ func init() {
 func (m *PKIManager) ServeCACert(w http.ResponseWriter, req *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.db == nil || len(m.db.keys) == 0 {
+	if m.db == nil || len(m.db.Keys) == 0 {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	keys := m.db.keys
+	keys := m.db.Keys
 	if kt := req.URL.Query().Get("keyType"); kt != "" {
 		k, _ := m.db.key(strings.ToLower(kt))
 		if k == nil {
@@ -571,7 +571,7 @@ func (m *PKIManager) handleStaticFile(w http.ResponseWriter, req *http.Request) 
 func (m *PKIManager) findCert(sn string) (*x509.Certificate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.db == nil || len(m.db.keys) == 0 {
+	if m.db == nil || len(m.db.Keys) == 0 {
 		return nil, errNotFound
 	}
 	i := slices.IndexFunc(m.db.IssuedCerts, func(c *certificate) bool {

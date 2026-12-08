@@ -696,3 +696,23 @@ func TestTokenAlgorithmOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestUsesTokenAlgorithm(t *testing.T) {
+	for _, tc := range []struct {
+		sso  *BackendSSO
+		want bool
+	}{
+		{nil, false},
+		{&BackendSSO{}, false},
+		{&BackendSSO{IDTokenAlgorithm: "ES256"}, false},
+		{&BackendSSO{IDTokenAlgorithm: "ES384"}, true},
+		{&BackendSSO{LocalOIDCServer: &LocalOIDCServer{IDTokenAlgorithm: "ES384"}}, true},
+		{&BackendSSO{LocalOIDCServer: &LocalOIDCServer{AccessTokenAlgorithm: "ES384"}}, true},
+		{&BackendSSO{LocalOIDCServer: &LocalOIDCServer{IDTokenAlgorithm: "RS256", AccessTokenAlgorithm: "ES256"}}, false},
+	} {
+		cfg := &Config{Backends: []*Backend{{}, {SSO: tc.sso}}}
+		if got := cfg.usesTokenAlgorithm("ES384"); got != tc.want {
+			t.Errorf("usesTokenAlgorithm(%+v) = %v, want %v", tc.sso, got, tc.want)
+		}
+	}
+}

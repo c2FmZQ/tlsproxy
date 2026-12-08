@@ -186,10 +186,10 @@ func TestKeyTypeChange(t *testing.T) {
 	if len(cas) != 2 || !cas[0].Equal(ca1) || !cas[1].Equal(ca3) {
 		t.Fatalf("CACerts = %v, want [ca1 ca3]", cas)
 	}
-	// The first key stays in the legacy fields.
+	// The first key stays first.
 	m3.mu.Lock()
-	if !bytes.Equal(m3.db.CACert.Raw, ca1.Raw) || len(m3.db.OtherKeys) != 1 {
-		t.Errorf("unexpected stored data: CACert is ca1 = %v, len(OtherKeys) = %d", bytes.Equal(m3.db.CACert.Raw, ca1.Raw), len(m3.db.OtherKeys))
+	if len(m3.db.Keys) != 2 || !bytes.Equal(m3.db.Keys[0].CACert.Raw, ca1.Raw) || !bytes.Equal(m3.db.Keys[1].CACert.Raw, ca3.Raw) {
+		t.Errorf("unexpected stored data: len(Keys) = %d", len(m3.db.Keys))
 	}
 	m3.mu.Unlock()
 
@@ -326,9 +326,78 @@ func mustParseKey(t *testing.T, m *PKIManager, idx int) any {
 		t.Fatalf("open: %v", err)
 	}
 	defer commit(false, nil)
-	key, err := m.parseKeyBytes(m.db.keys[idx].PrivateKey)
+	key, err := m.parseKeyBytes(m.db.Keys[idx].PrivateKey)
 	if err != nil {
 		t.Fatalf("parseKeyBytes: %v", err)
 	}
 	return key
+}
+
+func TestMigrateLegacyKey(t *testing.T) {
+	mk, err := crypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("crypto.CreateMasterKey: %v", err)
+	}
+	store := storage.New(t.TempDir(), mk)
+
+	m1 := newPKIWithKeyType(t, store, "ecdsa-p256")
+	ca1, err := m1.CACert()
+	if err != nil {
+		t.Fatalf("CACert: %v", err)
+	}
+	leaf := issueTestCert(t, m1)
+	if err := m1.RevokeCertificate(leaf.SerialNumber, RevokeReasonKeyCompromise); err != nil {
+		t.Fatalf("RevokeCertificate: %v", err)
+	}
+	fetchCRL(t, m1, "/crl")
+
+	// Rewrite the data in the legacy format, with the key in the deprecated
+	// fields.
+	var ca *certificateAuthority
+	commit, err := store.OpenForUpdate(m1.pkiFile, &ca)
+	if err != nil {
+		t.Fatalf("OpenForUpdate: %v", err)
+	}
+	if len(ca.Keys) != 1 {
+		t.Fatalf("len(Keys) = %d, want 1", len(ca.Keys))
+	}
+	k := ca.Keys[0]
+	if len(k.DelegateCerts) == 0 || len(k.RevocationLists) == 0 {
+		t.Fatalf("missing delegate certs or revocation lists")
+	}
+	ca.PrivateKey = k.PrivateKey
+	ca.CACert = k.CACert
+	ca.DelegateKey = k.DelegateKey
+	ca.DelegateCerts = k.DelegateCerts
+	ca.RevocationLists = k.RevocationLists
+	ca.Keys = nil
+	if err := commit(true, nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	m2 := newPKIWithKeyType(t, store, "")
+	if ca, err := m2.CACert(); err != nil || !ca.Equal(ca1) {
+		t.Fatalf("CACert = %v, %v, want ca1", ca, err)
+	}
+	if !m2.IsRevoked(leaf.SerialNumber) {
+		t.Error("leaf isn't revoked")
+	}
+	if got := ocspStatus(t, m2, leaf, ca1); got != ocsp.Revoked {
+		t.Errorf("OCSP status = %d, want revoked", got)
+	}
+	if !crlHasSerial(fetchCRL(t, m2, "/crl"), leaf) {
+		t.Error("CRL doesn't have the revoked leaf")
+	}
+
+	// The key was moved to Keys, and the deprecated fields are empty.
+	var got certificateAuthority
+	if err := store.ReadDataFile(m2.pkiFile, &got); err != nil {
+		t.Fatalf("ReadDataFile: %v", err)
+	}
+	if len(got.Keys) != 1 || !bytes.Equal(got.Keys[0].CACert.Raw, ca1.Raw) || !bytes.Equal(got.Keys[0].DelegateKey, k.DelegateKey) || len(got.Keys[0].RevocationLists) < len(k.RevocationLists) {
+		t.Errorf("unexpected Keys after migration: %d keys", len(got.Keys))
+	}
+	if got.PrivateKey != nil || got.CACert != nil || got.DelegateKey != nil || got.DelegateCerts != nil || got.RevocationLists != nil {
+		t.Error("deprecated fields aren't empty after migration")
+	}
 }

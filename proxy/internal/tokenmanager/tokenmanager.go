@@ -41,6 +41,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -107,10 +108,10 @@ type TokenManager struct {
 	mu      sync.Mutex
 	keys    tokenKeys
 	remotes map[string]*jwks.Remote
-
-	// tpmNoP384 is set when the TPM failed to create a P-384 key. It
-	// prevents repeated attempts, which would fail the same way.
-	tpmNoP384 bool
+	// es384 is true when ECDSA P-384 keys are created, to sign ES384
+	// tokens. It is always true when the keys aren't backed by a TPM.
+	// Otherwise, it is set by EnableES384.
+	es384 bool
 }
 
 // New returns a new TokenManager.
@@ -124,6 +125,7 @@ func New(store *storage.Storage, tpm *tpm.TPM, logger logger) (*TokenManager, er
 		logger:  logger,
 		client:  retryablehttp.NewClient(),
 		remotes: make(map[string]*jwks.Remote),
+		es384:   tpm == nil,
 	}
 	tm.client.Logger = nil
 	store.CreateEmptyFile(tokenKeyFile, &tm.keys)
@@ -178,6 +180,28 @@ func (tm *TokenManager) HMAC(b []byte) []byte {
 	return h[:]
 }
 
+// EnableES384 makes the token manager create ECDSA P-384 keys, which are needed
+// to sign ES384 tokens. When the keys are backed by a TPM, P-384 keys are only
+// created after EnableES384 is called, and it fails if the TPM doesn't support
+// them. Without a TPM, P-384 keys are always created. Once enabled, ES384 stays
+// enabled.
+func (tm *TokenManager) EnableES384() error {
+	tm.mu.Lock()
+	if tm.es384 {
+		tm.mu.Unlock()
+		return nil
+	}
+	tm.es384 = true
+	tm.mu.Unlock()
+	if err := tm.rotateKeys(); err != nil && err != storage.ErrRolledBack {
+		tm.mu.Lock()
+		tm.es384 = false
+		tm.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
 func (tm *TokenManager) rotateKeys() (retErr error) {
 	var keys tokenKeys
 	commit, err := tm.store.OpenForUpdate(tokenKeyFile, &keys)
@@ -190,6 +214,7 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 	// Reuse the keys that are already parsed, and parse the others.
 	tm.mu.Lock()
 	hasKeys := len(tm.keys.Keys) > 0
+	es384 := tm.es384
 	parsed := make(map[string]privateKey, len(tm.keys.Keys))
 	for _, k := range tm.keys.Keys {
 		parsed[k.ID] = k.privKey
@@ -214,7 +239,7 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 		changed = true
 	}
 	if len(keys.Keys) == 0 {
-		tk, err := tm.createNewTokenKeys()
+		tk, err := tm.createNewTokenKeys(es384)
 		if err != nil {
 			return err
 		}
@@ -222,25 +247,24 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 		changed = true
 	}
 
-	// The ECDSA P-384 keys were added after the other key types. Create one
-	// right away if none exists yet, instead of waiting up to 24 hours for
-	// the next rotation.
-	if !slices.ContainsFunc(keys.Keys, isP384Key) {
+	// The ECDSA P-384 keys were added after the other key types, and with a
+	// TPM, they are only created when ES384 is enabled. Create one right
+	// away if none exists yet, instead of waiting up to 24 hours for the
+	// next rotation.
+	if es384 && !slices.ContainsFunc(keys.Keys, isP384Key) {
 		tk, err := tm.createNewP384TokenKey()
 		if err != nil {
 			return err
 		}
-		if tk != nil {
-			keys.Keys = append(keys.Keys, tk)
-			changed = true
-		}
+		keys.Keys = append(keys.Keys, tk)
+		changed = true
 	}
 
 	newest := keys.Keys[len(keys.Keys)-1]
 	now := time.Now().UTC()
 
 	if newest.CreationTime.Add(24 * time.Hour).Before(now) {
-		tk, err := tm.createNewTokenKeys()
+		tk, err := tm.createNewTokenKeys(es384)
 		if err != nil {
 			return err
 		}
@@ -285,7 +309,9 @@ func (tm *TokenManager) parseKey(k *tokenKey) {
 	k.privKey = pk
 }
 
-func (tm *TokenManager) createNewTokenKeys() ([]*tokenKey, error) {
+// createNewTokenKeys creates a new set of keys. It includes an ECDSA P-384 key
+// when es384 is true.
+func (tm *TokenManager) createNewTokenKeys(es384 bool) ([]*tokenKey, error) {
 	var out []*tokenKey
 	if tm.tpm != nil {
 		ecKey, err := tm.createNewTPMECDSATokenKey(elliptic.P256())
@@ -312,30 +338,25 @@ func (tm *TokenManager) createNewTokenKeys() ([]*tokenKey, error) {
 		}
 		out = append(out, ecKey, rsaKey, edKey)
 	}
+	if !es384 {
+		return out, nil
+	}
 	p384Key, err := tm.createNewP384TokenKey()
 	if err != nil {
 		return nil, err
 	}
-	if p384Key != nil {
-		out = append(out, p384Key)
-	}
-	return out, nil
+	return append(out, p384Key), nil
 }
 
-// createNewP384TokenKey creates a new ECDSA P-384 key. When the keys are backed
-// by a TPM that doesn't support P-384, it logs the error and returns nil.
+// createNewP384TokenKey creates a new ECDSA P-384 key. It fails if the keys are
+// backed by a TPM that doesn't support P-384.
 func (tm *TokenManager) createNewP384TokenKey() (*tokenKey, error) {
 	if tm.tpm == nil {
 		return createNewECDSATokenKey(elliptic.P384())
 	}
-	if tm.tpmNoP384 {
-		return nil, nil
-	}
 	tk, err := tm.createNewTPMECDSATokenKey(elliptic.P384())
 	if err != nil {
-		tm.logger.Errorf("ERR TPM can't create ECDSA P-384 key, ES384 tokens are disabled: %v", err)
-		tm.tpmNoP384 = true
-		return nil, nil
+		return nil, fmt.Errorf("TPM can't create ECDSA P-384 key: %w", err)
 	}
 	return tk, nil
 }

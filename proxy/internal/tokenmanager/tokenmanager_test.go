@@ -206,6 +206,24 @@ func TestTokenManagerAlgorithms(t *testing.T) {
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
+			if tc.tpm != nil {
+				// With a TPM, P-384 keys are only created when
+				// ES384 is enabled.
+				if slices.ContainsFunc(tm.keys.Keys, isP384Key) {
+					t.Fatal("unexpected P-384 key")
+				}
+				if _, err := tm.CreateToken(jwt.MapClaims{"sub": "test"}, "ES384"); err == nil {
+					t.Fatal("CreateToken(ES384) succeeded before EnableES384")
+				}
+			}
+			for range 2 {
+				if err := tm.EnableES384(); err != nil {
+					t.Fatalf("EnableES384: %v", err)
+				}
+			}
+			if n := len(slices.DeleteFunc(slices.Clone(tm.keys.Keys), func(k *tokenKey) bool { return !isP384Key(k) })); n != 1 {
+				t.Fatalf("%d P-384 keys, want 1", n)
+			}
 			for _, alg := range SigningAlgorithms {
 				if alg == "EdDSA" && tc.tpm != nil {
 					continue
