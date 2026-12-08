@@ -27,6 +27,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -34,6 +35,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/c2FmZQ/storage"
@@ -471,5 +473,113 @@ func TestMigrateLegacyKey(t *testing.T) {
 	}
 	if got.PrivateKey != nil || got.CACert != nil || got.DelegateKey != nil || got.DelegateCerts != nil || got.RevocationLists != nil {
 		t.Error("deprecated fields aren't empty after migration")
+	}
+}
+
+func TestMLDSAKeyTypes(t *testing.T) {
+	mk, err := crypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("crypto.CreateMasterKey: %v", err)
+	}
+	store := storage.New(t.TempDir(), mk)
+
+	for _, tc := range []struct {
+		keyType string
+		params  mldsa.Parameters
+	}{
+		{"mldsa-44", mldsa.MLDSA44()},
+		{"mldsa-65", mldsa.MLDSA65()},
+		{"mldsa-87", mldsa.MLDSA87()},
+	} {
+		t.Run(tc.keyType, func(t *testing.T) {
+			m := newPKIWithKeyType(t, store, tc.keyType)
+			ca, err := m.CACert()
+			if err != nil {
+				t.Fatalf("CACert: %v", err)
+			}
+			if got := keyTypeOf(ca.PublicKey); got != tc.keyType {
+				t.Fatalf("keyTypeOf(CA) = %q, want %q", got, tc.keyType)
+			}
+
+			leafKey, err := mldsa.GenerateKey(tc.params)
+			if err != nil {
+				t.Fatalf("mldsa.GenerateKey: %v", err)
+			}
+			csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+				Subject: pkix.Name{CommonName: "mldsa-leaf"},
+			}, leafKey)
+			if err != nil {
+				t.Fatalf("CreateCertificateRequest: %v", err)
+			}
+			cr, err := m.ValidateCertificateRequest(csr)
+			if err != nil {
+				t.Fatalf("ValidateCertificateRequest: %v", err)
+			}
+			raw, err := m.IssueCertificate(cr)
+			if err != nil {
+				t.Fatalf("IssueCertificate: %v", err)
+			}
+			leaf, err := x509.ParseCertificate(raw)
+			if err != nil {
+				t.Fatalf("ParseCertificate: %v", err)
+			}
+			if got := keyTypeOf(leaf.PublicKey); got != tc.keyType {
+				t.Errorf("keyTypeOf(leaf) = %q, want %q", got, tc.keyType)
+			}
+			if leaf.KeyUsage != x509.KeyUsageDigitalSignature {
+				t.Errorf("leaf.KeyUsage = %v, want KeyUsageDigitalSignature", leaf.KeyUsage)
+			}
+			roots := x509.NewCertPool()
+			roots.AddCert(ca)
+			if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
+				t.Errorf("Verify(leaf): %v", err)
+			}
+			if got := ocspStatus(t, m, leaf, ca); got != ocsp.Good {
+				t.Errorf("OCSP(leaf) = %d, want Good", got)
+			}
+			if err := m.RevokeCertificate(leaf.SerialNumber, RevokeReasonKeyCompromise); err != nil {
+				t.Fatalf("RevokeCertificate: %v", err)
+			}
+			if got := ocspStatus(t, m, leaf, ca); got != ocsp.Revoked {
+				t.Errorf("OCSP(leaf) after revoke = %d, want Revoked", got)
+			}
+			crl := fetchCRL(t, m, "https://pki.example.com/crl?keyType="+tc.keyType)
+			if err := crl.CheckSignatureFrom(ca); err != nil {
+				t.Errorf("CRL CheckSignatureFrom: %v", err)
+			}
+			if !crlHasSerial(crl, leaf) {
+				t.Errorf("CRL missing revoked leaf")
+			}
+		})
+	}
+}
+
+func TestMLDSAKeyTypesTPM(t *testing.T) {
+	rwc, err := simulator.Get()
+	if err != nil {
+		t.Fatalf("simulator.Get: %v", err)
+	}
+	tpmSim, err := tpm.New(tpm.WithTPM(rwc))
+	if err != nil {
+		t.Fatalf("tpm.New: %v", err)
+	}
+	defer tpmSim.Close()
+
+	// ML-DSA keys can't be created with a TPM.
+	for _, kt := range []string{"mldsa-44", "mldsa-65", "mldsa-87"} {
+		mk, err := crypto.CreateAESMasterKeyForTest()
+		if err != nil {
+			t.Fatalf("crypto.CreateMasterKey: %v", err)
+		}
+		_, err = New(Options{
+			Name:     "pki-test",
+			KeyType:  kt,
+			Endpoint: "https://pki.example.com",
+			Store:    storage.New(t.TempDir(), mk),
+			TPM:      tpmSim,
+		})
+		if err == nil || !strings.Contains(err.Error(), "unexpected key type") {
+			t.Errorf("New(%q) with TPM: err = %v, want unexpected key type", kt, err)
+		}
 	}
 }

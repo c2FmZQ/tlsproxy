@@ -50,6 +50,9 @@ func TestKeyTypeFormat(t *testing.T) {
 		{keyType: "ecdsa-p256", format: "p12", contentType: "application/x-pkcs12", ext: ".p12"},
 		{keyType: "rsa-2048", format: "p12", contentType: "application/x-pkcs12", ext: ".p12"},
 		{keyType: "ed25519", format: "gpg", dnsName: "example.com", contentType: "application/octet-stream", ext: ".pem.gpg"},
+		{keyType: "mldsa-44", format: "gpg", contentType: "application/octet-stream", ext: ".pem.gpg"},
+		{keyType: "mldsa-65", format: "p12", contentType: "application/x-pkcs12", ext: ".p12"},
+		{keyType: "mldsa-87", format: "p12", contentType: "application/x-pkcs12", ext: ".p12"},
 	} {
 		privKey, err := keys.GenerateKey(tc.keyType)
 		if err != nil {

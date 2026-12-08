@@ -31,6 +31,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -93,11 +94,11 @@ func (defaultLogger) Errorf(format string, args ...any) {
 type Options struct {
 	// Name is the names of the PKI manager.
 	Name string
-	// KeyType is one of ed25519, rsa-2048, rsa-4096, ecdsa-p384, etc. New
-	// certificates are signed with a CA key of this type. If the CA doesn't
-	// have a key of this type yet, a new key and CA certificate are
-	// created. The CA's other keys are kept to manage the certificates
-	// that they issued.
+	// KeyType is one of ed25519, mldsa-44, mldsa-65, mldsa-87, rsa-2048,
+	// rsa-4096, ecdsa-p384, etc. New certificates are signed with a CA key
+	// of this type. If the CA doesn't have a key of this type yet, a new
+	// key and CA certificate are created. The CA's other keys are kept to
+	// manage the certificates that they issued.
 	//
 	// When empty, the CA's first key is used. If the CA doesn't exist yet,
 	// a new ecdsa-p384 key is created, or ecdsa-p256 with a TPM.
@@ -233,6 +234,17 @@ func keyTypeOf(pub crypto.PublicKey) string {
 		return fmt.Sprintf("rsa-%d", pub.N.BitLen())
 	case ed25519.PublicKey:
 		return "ed25519"
+	case *mldsa.PublicKey:
+		switch pub.Parameters() {
+		case mldsa.MLDSA44():
+			return "mldsa-44"
+		case mldsa.MLDSA65():
+			return "mldsa-65"
+		case mldsa.MLDSA87():
+			return "mldsa-87"
+		default:
+			return ""
+		}
 	default:
 		return ""
 	}
@@ -644,7 +656,7 @@ func (m *PKIManager) rotateDelegateCert(kt string, caCert *x509.Certificate) err
 	now := time.Now().UTC()
 
 	delegateKT := kt
-	if delegateKT == "ed25519" {
+	if delegateKT == "ed25519" || strings.HasPrefix(delegateKT, "mldsa-") {
 		// The OCSP code only supports RSA and ECDSA.
 		delegateKT = "ecdsa-p384"
 	}
@@ -1127,6 +1139,7 @@ func (m *PKIManager) ValidateCertificateRequest(csr []byte) (*x509.CertificateRe
 			return nil, errors.New("ecdsa curve too small")
 		}
 	case ed25519.PublicKey:
+	case *mldsa.PublicKey:
 	default:
 		return nil, errors.New("unsupported public key type")
 	}
@@ -1155,6 +1168,11 @@ func (m *PKIManager) IssueCertificate(cr *x509.CertificateRequest) (cert []byte,
 	} else {
 		eku = append(eku, x509.ExtKeyUsageClientAuth)
 	}
+	keyUsage := x509.KeyUsageDataEncipherment | x509.KeyUsageDigitalSignature
+	if cr.PublicKeyAlgorithm == x509.MLDSA {
+		// RFC 9881 Section 5: ML-DSA is a signature-only algorithm.
+		keyUsage = x509.KeyUsageDigitalSignature
+	}
 	templ := &x509.Certificate{
 		Version:               cr.Version,
 		SerialNumber:          sn,
@@ -1163,7 +1181,7 @@ func (m *PKIManager) IssueCertificate(cr *x509.CertificateRequest) (cert []byte,
 		Subject:               cr.Subject,
 		NotBefore:             now,
 		NotAfter:              now.Add(issuedCertsLifetime),
-		KeyUsage:              x509.KeyUsageDataEncipherment | x509.KeyUsageDigitalSignature,
+		KeyUsage:              keyUsage,
 		BasicConstraintsValid: true,
 		ExtKeyUsage:           eku,
 		OCSPServer:            m.opts.OCSPServer,

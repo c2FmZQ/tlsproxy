@@ -101,6 +101,7 @@ function showForm() {
     wasmLoaded = true;
   }
   document.getElementById('csrform').style.display = 'block';
+  selectKeyType(document.querySelector('#csrform select[name="keytype"]'));
 }
 function hideForm() {
   document.getElementById('csrform').style.display = 'none';
@@ -110,6 +111,13 @@ function selectUsage(e) {
   const isServer = e.options[e.selectedIndex].value === 'server';
   for (const e of document.querySelectorAll('.dnsinput')) {
     if (isServer) e.classList.add('selected');
+    else e.classList.remove('selected');
+  }
+}
+function selectKeyType(e) {
+  const isMLDSA = e.options[e.selectedIndex].value.startsWith('mldsa-');
+  for (const e of document.querySelectorAll('.mldsawarning')) {
+    if (isMLDSA) e.classList.add('selected');
     else e.classList.remove('selected');
   }
 }

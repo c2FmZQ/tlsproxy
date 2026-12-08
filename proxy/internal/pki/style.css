@@ -112,3 +112,12 @@ textarea {
 .dnsinput.selected {
   display: block;
 }
+.mldsawarning {
+  display: none;
+  color: darkred;
+  font-size: smaller;
+  max-width: 20rem;
+}
+.mldsawarning.selected {
+  display: block;
+}

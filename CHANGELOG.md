@@ -11,6 +11,8 @@
   `keyType` differs from the type of the existing CA key, a new CA key and certificate are created on upgrade, and new
   certificates are signed with them. Install the new CA certificate where the CA is trusted, or set `keyType` to the
   type of the existing key.
+* SSH certificate authorities with a `mldsa44-ed25519` key store it in a format that older versions can't read. After
+  a downgrade, older versions reject any configuration that includes such a CA.
 
 ### :star2: New features
 
@@ -28,6 +30,14 @@
 * New options to choose the token signing algorithms of each backend: `sso.idTokenAlgorithm` (default `ES256`),
   `sso.localOIDCServer.idTokenAlgorithm` (default `RS256`), and `sso.localOIDCServer.accessTokenAlgorithm` (default
   `ES256`). Valid values are `ES256`, `ES384`, `RS256`, and `EdDSA` (not with `hwBacked`).
+* ML-DSA (post-quantum) keys for PKI certificate authorities: `keyType` can be `mldsa-44`, `mldsa-65`, or `mldsa-87`
+  (not with `hwBacked`). The CAs also issue certificates for ML-DSA keys, and the PKI certificate management page can
+  create them. Most web browsers and operating systems don't support ML-DSA certificates yet.
+* ML-DSA keys for SSH certificate authorities: `keyType` can be the composite ML-DSA-44 and Ed25519 algorithm,
+  `mldsa44-ed25519` (also accepted as `ssh-mldsa44-ed25519`), not with `hwBacked`. Only use it if all the SSH servers
+  that trust the CA support it, e.g. servers based on `golang.org/x/crypto/ssh`. The CAs also issue certificates for
+  `ssh-mldsa44-ed25519` user keys, and for pure ML-DSA user keys (`ssh-mldsa-44`, `ssh-mldsa-65`, `ssh-mldsa-87`)
+  with Go-specific certificate types that only `golang.org/x/crypto/ssh` supports.
 
 ### :wrench: Misc
 

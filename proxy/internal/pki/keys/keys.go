@@ -28,6 +28,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"fmt"
@@ -40,6 +41,13 @@ func GenerateKey(keyType string) (crypto.PrivateKey, error) {
 	case "ed25519":
 		_, privKey, err := ed25519.GenerateKey(rand.Reader)
 		return privKey, err
+
+	case "mldsa-44":
+		return mldsa.GenerateKey(mldsa.MLDSA44())
+	case "mldsa-65":
+		return mldsa.GenerateKey(mldsa.MLDSA65())
+	case "mldsa-87":
+		return mldsa.GenerateKey(mldsa.MLDSA87())
 
 	case "ecdsa-p224", "ecdsa-p256", "ecdsa-p384", "ecdsa-p521":
 		var crv elliptic.Curve
