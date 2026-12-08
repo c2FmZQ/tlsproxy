@@ -57,6 +57,7 @@ import (
 	"github.com/c2FmZQ/storage/autocertcache"
 	"github.com/c2FmZQ/storage/crypto"
 	"github.com/c2FmZQ/tpm"
+	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/google/go-tpm-tools/simulator"
 	"github.com/pires/go-proxyproto"
 	"golang.org/x/crypto/acme/autocert"
@@ -2008,5 +2009,59 @@ func TestPKIOCSPPost(t *testing.T) {
 	}
 	if ocspResp.Status != ocsp.Good {
 		t.Errorf("ocspResp.Status = %v, want %v", ocspResp.Status, ocsp.Good)
+	}
+}
+
+func TestReconfigureEnablesES384(t *testing.T) {
+	cfg := &Config{
+		HTTPAddr: newPtr("localhost:0"),
+		TLSAddr:  newPtr("localhost:0"),
+		CacheDir: newPtr(t.TempDir()),
+		HWBacked: newPtr(true),
+		MaxOpen:  newPtr(100),
+		OIDCProviders: []*ConfigOIDC{
+			{
+				Name:          "test-idp",
+				AuthEndpoint:  "https://idp/authorization",
+				TokenEndpoint: "https://idp/token",
+				RedirectURL:   "https://example.com/redirect",
+				ClientID:      "CLIENTID",
+				ClientSecret:  "CLIENTSECRET",
+				Domain:        "example.com",
+			},
+		},
+		Backends: []*Backend{
+			{
+				ServerNames: []string{"example.com"},
+				Mode:        "LOCAL",
+				SSO: &BackendSSO{
+					Provider: "test-idp",
+					LocalOIDCServer: &LocalOIDCServer{
+						Clients: []*LocalOIDCClient{{ID: "foo"}},
+					},
+				},
+			},
+		},
+	}
+	p := newTestProxy(cfg, nil)
+	t.Cleanup(func() { p.tpm.Close() })
+
+	// With a TPM, P-384 keys are only created when ES384 is configured.
+	claims := jwt.MapClaims{"sub": "test"}
+	if _, err := p.tokenManager.CreateToken(claims, "ES384"); err == nil {
+		t.Fatal("CreateToken(ES384) succeeded before ES384 was configured")
+	}
+
+	cfg = cfg.clone()
+	cfg.Backends[0].SSO.LocalOIDCServer.AccessTokenAlgorithm = "ES384"
+	if err := p.Reconfigure(cfg); err != nil {
+		t.Fatalf("Reconfigure: %v", err)
+	}
+	tok, err := p.tokenManager.CreateToken(claims, "ES384")
+	if err != nil {
+		t.Fatalf("CreateToken(ES384): %v", err)
+	}
+	if _, err := p.tokenManager.ValidateToken(tok); err != nil {
+		t.Errorf("ValidateToken: %v", err)
 	}
 }

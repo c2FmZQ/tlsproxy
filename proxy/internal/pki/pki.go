@@ -934,6 +934,17 @@ func (m *PKIManager) OCSPResponse(req *ocsp.Request) ([]byte, error) {
 	idx := slices.IndexFunc(m.db.IssuedCerts, func(c *certificate) bool {
 		return c.SerialNumber == snh
 	})
+	if idx >= 0 && issuerMatch && len(m.db.Keys) > 1 {
+		// A certificate issued by another CA key is a non-issued
+		// certificate for this key.
+		cert, err := m.db.IssuedCerts[idx].parse()
+		if err != nil {
+			return nil, err
+		}
+		if !issuedBy(cert, caCert) {
+			idx = -1
+		}
+	}
 
 	now := time.Now().UTC()
 

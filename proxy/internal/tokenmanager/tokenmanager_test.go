@@ -25,6 +25,7 @@ package tokenmanager
 
 import (
 	"crypto/x509"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -169,7 +170,7 @@ func TestTokenManagerHMACRaceAndMissingKey(t *testing.T) {
 			tm.mu.Lock()
 			tm.keys.Keys = nil
 			tm.mu.Unlock()
-			_ = tm.rotateKeys()
+			_ = tm.rotateKeys(false)
 		}
 	}()
 	for i := 0; i < 100; i++ {
@@ -365,5 +366,84 @@ func TestTokenManagerReplacesExpiredP384Key(t *testing.T) {
 	}
 	if _, err := tm.CreateToken(jwt.MapClaims{"sub": "test"}, "ES384"); err != nil {
 		t.Errorf("CreateToken(ES384): %v", err)
+	}
+}
+
+func TestTokenManagerP384Failure(t *testing.T) {
+	mk, err := crypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("crypto.CreateMasterKey: %v", err)
+	}
+	store := storage.New(t.TempDir(), mk)
+	tm, err := New(store, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tm.createP384Key = func() (*tokenKey, error) {
+		return nil, errors.New("no P-384")
+	}
+
+	// ageKeys makes all the keys 25 hours old, so that the next rotation
+	// creates new keys. With dropP384, it also removes the P-384 keys.
+	ageKeys := func(dropP384 bool) {
+		t.Helper()
+		var keys tokenKeys
+		commit, err := store.OpenForUpdate(tokenKeyFile, &keys)
+		if err != nil {
+			t.Fatalf("OpenForUpdate: %v", err)
+		}
+		keys.Keys = slices.DeleteFunc(keys.Keys, func(k *tokenKey) bool {
+			k.CreationTime = time.Now().UTC().Add(-25 * time.Hour)
+			if !dropP384 {
+				return false
+			}
+			pk, err := x509.ParsePKCS8PrivateKey(k.Key)
+			if err != nil {
+				t.Fatalf("ParsePKCS8PrivateKey: %v", err)
+			}
+			k.privKey = pk.(privateKey)
+			return isP384Key(k)
+		})
+		if err := commit(true, nil); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+	}
+	numKeys := func() int {
+		tm.mu.Lock()
+		defer tm.mu.Unlock()
+		return len(tm.keys.Keys)
+	}
+
+	// With a P-384 key, the other keys rotate.
+	ageKeys(false)
+	n := numKeys()
+	if err := tm.rotateKeys(false); err != nil {
+		t.Fatalf("rotateKeys: %v", err)
+	}
+	if got, want := numKeys(), n+3; got != want {
+		t.Errorf("%d keys, want %d", got, want)
+	}
+
+	// Without a P-384 key, the other keys still rotate during routine
+	// rotation, but EnableES384 fails.
+	ageKeys(true)
+	n = numKeys() - 1
+	if err := tm.rotateKeys(false); err != nil {
+		t.Fatalf("rotateKeys: %v", err)
+	}
+	if got, want := numKeys(), n+3; got != want {
+		t.Errorf("%d keys, want %d", got, want)
+	}
+	tm.mu.Lock()
+	tm.es384 = false
+	tm.mu.Unlock()
+	if err := tm.EnableES384(); err == nil {
+		t.Error("EnableES384 succeeded")
+	}
+	tm.mu.Lock()
+	es384 := tm.es384
+	tm.mu.Unlock()
+	if es384 {
+		t.Error("ES384 is enabled after EnableES384 failed")
 	}
 }

@@ -263,6 +263,13 @@ func TestKeyTypeChange(t *testing.T) {
 	if got := ocspStatus(t, m3, leaf3, ca3); got != ocsp.Good {
 		t.Errorf("OCSP(leaf3) = %d, want Good", got)
 	}
+	// A certificate issued by the other key is a non-issued certificate.
+	if got := ocspStatus(t, m3, leaf3, ca1); got != ocsp.Revoked {
+		t.Errorf("OCSP(leaf3, ca1) = %d, want Revoked", got)
+	}
+	if got := ocspStatus(t, m3, leaf1, ca3); got != ocsp.Revoked {
+		t.Errorf("OCSP(leaf1, ca3) = %d, want Revoked", got)
+	}
 
 	// Revoke both certificates. Each one is in the CRL of its key.
 	if err := m3.RevokeCertificate(leaf1.SerialNumber, RevokeReasonKeyCompromise); err != nil {
