@@ -41,6 +41,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -59,6 +60,14 @@ import (
 const (
 	tokenKeyFile = "token-keys"
 )
+
+// SigningAlgorithms is the list of algorithms that can be used to sign tokens
+// with CreateToken. EdDSA is not available when keys are backed by a TPM.
+var SigningAlgorithms = []string{"ES256", "ES384", "RS256", "EdDSA"}
+
+// validationAlgorithms is the list of algorithms accepted when validating
+// tokens.
+var validationAlgorithms = []string{"ES256", "ES384", "RS256", "EdDSA"}
 
 type tokenKeys struct {
 	HMACKey []byte
@@ -99,6 +108,12 @@ type TokenManager struct {
 	mu      sync.Mutex
 	keys    tokenKeys
 	remotes map[string]*jwks.Remote
+	// es384 is true when ECDSA P-384 keys are created, to sign ES384
+	// tokens. It is always true when the keys aren't backed by a TPM.
+	// Otherwise, it is set by EnableES384.
+	es384 bool
+	// createP384Key creates a new ECDSA P-384 key. Tests can replace it.
+	createP384Key func() (*tokenKey, error)
 }
 
 // New returns a new TokenManager.
@@ -112,10 +127,12 @@ func New(store *storage.Storage, tpm *tpm.TPM, logger logger) (*TokenManager, er
 		logger:  logger,
 		client:  retryablehttp.NewClient(),
 		remotes: make(map[string]*jwks.Remote),
+		es384:   tpm == nil,
 	}
+	tm.createP384Key = tm.createNewP384TokenKey
 	tm.client.Logger = nil
 	store.CreateEmptyFile(tokenKeyFile, &tm.keys)
-	if err := tm.rotateKeys(); err != nil {
+	if err := tm.rotateKeys(false); err != nil {
 		return nil, err
 	}
 	return &tm, nil
@@ -128,7 +145,7 @@ func (tm *TokenManager) KeyRotationLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(time.Hour):
-			if err := tm.rotateKeys(); err != nil && err != storage.ErrRolledBack {
+			if err := tm.rotateKeys(false); err != nil && err != storage.ErrRolledBack {
 				tm.logger.Errorf("ERR tokenManager.rotateKeys(): %v", err)
 			}
 		}
@@ -166,7 +183,34 @@ func (tm *TokenManager) HMAC(b []byte) []byte {
 	return h[:]
 }
 
-func (tm *TokenManager) rotateKeys() (retErr error) {
+// EnableES384 makes the token manager create ECDSA P-384 keys, which are needed
+// to sign ES384 tokens. When the keys are backed by a TPM, P-384 keys are only
+// created after EnableES384 is called, and it fails if the TPM doesn't support
+// them. Without a TPM, P-384 keys are always created. Once enabled, ES384 stays
+// enabled.
+func (tm *TokenManager) EnableES384() error {
+	tm.mu.Lock()
+	if tm.es384 {
+		tm.mu.Unlock()
+		return nil
+	}
+	tm.es384 = true
+	tm.mu.Unlock()
+	if err := tm.rotateKeys(true); err != nil && err != storage.ErrRolledBack {
+		tm.mu.Lock()
+		tm.es384 = false
+		tm.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// rotateKeys creates new keys and removes old ones, when needed. When ES384 is
+// enabled, it also creates an ECDSA P-384 key with each new set of keys, and
+// when no P-384 key exists. If the P-384 key can't be created, rotateKeys
+// returns an error when requireP384 is true. Otherwise, it logs the error and
+// tries again at the next rotation, so that the other keys keep rotating.
+func (tm *TokenManager) rotateKeys(requireP384 bool) (retErr error) {
 	var keys tokenKeys
 	commit, err := tm.store.OpenForUpdate(tokenKeyFile, &keys)
 	if err != nil {
@@ -175,6 +219,26 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 	defer commit(false, &retErr)
 	var changed bool
 
+	// Reuse the keys that are already parsed, and parse the others.
+	tm.mu.Lock()
+	hasKeys := len(tm.keys.Keys) > 0
+	es384 := tm.es384
+	parsed := make(map[string]privateKey, len(tm.keys.Keys))
+	for _, k := range tm.keys.Keys {
+		parsed[k.ID] = k.privKey
+	}
+	tm.mu.Unlock()
+	for _, k := range keys.Keys {
+		if pk, ok := parsed[k.ID]; ok {
+			k.privKey = pk
+			continue
+		}
+		tm.parseKey(k)
+	}
+	keys.Keys = slices.DeleteFunc(keys.Keys, func(k *tokenKey) bool {
+		return k.privKey == nil
+	})
+
 	if len(keys.HMACKey) == 0 {
 		keys.HMACKey = make([]byte, 32)
 		if _, err := io.ReadFull(rand.Reader, keys.HMACKey); err != nil {
@@ -182,6 +246,7 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 		}
 		changed = true
 	}
+	var needP384 bool
 	if len(keys.Keys) == 0 {
 		tk, err := tm.createNewTokenKeys()
 		if err != nil {
@@ -189,6 +254,7 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 		}
 		keys.Keys = append(keys.Keys, tk...)
 		changed = true
+		needP384 = es384
 	}
 
 	newest := keys.Keys[len(keys.Keys)-1]
@@ -201,47 +267,73 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 		}
 		keys.Keys = append(keys.Keys, tk...)
 		changed = true
+		needP384 = es384
 	}
 	if keys.Keys[0].CreationTime.Add(7 * 24 * time.Hour).Before(now) {
 		keys.Keys = keys.Keys[1:]
 		changed = true
 	}
-	tm.mu.Lock()
-	hasKeys := len(tm.keys.Keys) > 0
-	tm.mu.Unlock()
+
+	// The ECDSA P-384 keys were added after the other key types, and with a
+	// TPM, they are only created when ES384 is enabled. Create one with
+	// each new set of keys, and right away if none exists, instead of
+	// waiting up to 24 hours for the next rotation. This runs after old
+	// keys are removed, so that removing the last P-384 key doesn't leave
+	// none until the next rotation.
+	if es384 && !slices.ContainsFunc(keys.Keys, isP384Key) {
+		needP384 = true
+	}
+	if needP384 {
+		tk, err := tm.createP384Key()
+		if err != nil {
+			if requireP384 {
+				return err
+			}
+			tm.logger.Errorf("ERR %v", err)
+		} else {
+			keys.Keys = append(keys.Keys, tk)
+			changed = true
+		}
+	}
 	if !changed && hasKeys {
 		return nil
 	}
-
-	for _, k := range keys.Keys {
-		if tm.tpm != nil {
-			privKey, err := tm.tpm.UnmarshalKey(k.Key)
-			if err != nil {
-				tm.logger.Errorf("ERR tpm.UnmarshalKey: %v", err)
-				continue
-			}
-			k.privKey = privKey
-			continue
-		}
-		privKey, err := x509.ParsePKCS8PrivateKey(k.Key)
-		if err != nil {
-			tm.logger.Errorf("ERR x509.ParsePKCS8PrivateKey: %v", err)
-			continue
-		}
-		k.privKey = privKey.(privateKey)
-	}
-	keys.Keys = slices.DeleteFunc(keys.Keys, func(k *tokenKey) bool {
-		return k.privKey == nil
-	})
 	tm.mu.Lock()
 	tm.keys = keys
 	tm.mu.Unlock()
 	return commit(true, nil)
 }
 
-func (tm *TokenManager) createNewTokenKeys() ([]*tokenKey, error) {
+// parseKey sets k.privKey from k.Key. It logs an error and leaves k.privKey
+// nil if the key can't be parsed.
+func (tm *TokenManager) parseKey(k *tokenKey) {
 	if tm.tpm != nil {
-		ecKey, err := tm.createNewTPMECDSATokenKey()
+		privKey, err := tm.tpm.UnmarshalKey(k.Key)
+		if err != nil {
+			tm.logger.Errorf("ERR tpm.UnmarshalKey: %v", err)
+			return
+		}
+		k.privKey = privKey
+		return
+	}
+	privKey, err := x509.ParsePKCS8PrivateKey(k.Key)
+	if err != nil {
+		tm.logger.Errorf("ERR x509.ParsePKCS8PrivateKey: %v", err)
+		return
+	}
+	pk, ok := privKey.(privateKey)
+	if !ok {
+		tm.logger.Errorf("ERR unexpected private key type %T", privKey)
+		return
+	}
+	k.privKey = pk
+}
+
+// createNewTokenKeys creates a new set of keys, without ECDSA P-384 keys.
+func (tm *TokenManager) createNewTokenKeys() ([]*tokenKey, error) {
+	var out []*tokenKey
+	if tm.tpm != nil {
+		ecKey, err := tm.createNewTPMECDSATokenKey(elliptic.P256())
 		if err != nil {
 			return nil, err
 		}
@@ -249,29 +341,52 @@ func (tm *TokenManager) createNewTokenKeys() ([]*tokenKey, error) {
 		if err != nil {
 			return nil, err
 		}
-		return []*tokenKey{ecKey, rsaKey}, nil
+		out = append(out, ecKey, rsaKey)
+	} else {
+		ecKey, err := createNewECDSATokenKey(elliptic.P256())
+		if err != nil {
+			return nil, err
+		}
+		rsaKey, err := createNewRSATokenKey()
+		if err != nil {
+			return nil, err
+		}
+		edKey, err := createNewED25519TokenKey()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ecKey, rsaKey, edKey)
 	}
-	ecKey, err := createNewECDSATokenKey()
-	if err != nil {
-		return nil, err
-	}
-	rsaKey, err := createNewRSATokenKey()
-	if err != nil {
-		return nil, err
-	}
-	edKey, err := createNewED25519TokenKey()
-	if err != nil {
-		return nil, err
-	}
-	return []*tokenKey{ecKey, rsaKey, edKey}, nil
+	return out, nil
 }
 
-func createNewECDSATokenKey() (*tokenKey, error) {
+// createNewP384TokenKey creates a new ECDSA P-384 key. It fails if the keys are
+// backed by a TPM that doesn't support P-384.
+func (tm *TokenManager) createNewP384TokenKey() (*tokenKey, error) {
+	if tm.tpm == nil {
+		return createNewECDSATokenKey(elliptic.P384())
+	}
+	tk, err := tm.createNewTPMECDSATokenKey(elliptic.P384())
+	if err != nil {
+		return nil, fmt.Errorf("TPM can't create ECDSA P-384 key: %w", err)
+	}
+	return tk, nil
+}
+
+func isP384Key(k *tokenKey) bool {
+	if k.privKey == nil {
+		return false
+	}
+	pub, ok := k.privKey.Public().(*ecdsa.PublicKey)
+	return ok && pub.Curve == elliptic.P384()
+}
+
+func createNewECDSATokenKey(curve elliptic.Curve) (*tokenKey, error) {
 	var id [16]byte
 	if _, err := io.ReadFull(rand.Reader, id[:]); err != nil {
 		return nil, err
 	}
-	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privKey, err := ecdsa.GenerateKey(curve, rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -288,12 +403,12 @@ func createNewECDSATokenKey() (*tokenKey, error) {
 	return tk, nil
 }
 
-func (tm *TokenManager) createNewTPMECDSATokenKey() (*tokenKey, error) {
+func (tm *TokenManager) createNewTPMECDSATokenKey(curve elliptic.Curve) (*tokenKey, error) {
 	var id [16]byte
 	if _, err := io.ReadFull(rand.Reader, id[:]); err != nil {
 		return nil, err
 	}
-	privKey, err := tm.tpm.CreateKey(tpm.WithECC(elliptic.P256()))
+	privKey, err := tm.tpm.CreateKey(tpm.WithECC(curve))
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +498,7 @@ func (tm *TokenManager) CreateToken(claims jwt.Claims, alg string) (string, erro
 		if tm.tpm != nil {
 			alg = "ES256"
 		} else {
-			alg = "EdDSA"
+			alg = "ES384"
 		}
 	}
 
@@ -394,9 +509,10 @@ func (tm *TokenManager) CreateToken(claims jwt.Claims, alg string) (string, erro
 	}
 	var tk *tokenKey
 	for _, k := range tm.keys.Keys {
-		switch method.(type) {
+		switch m := method.(type) {
 		case *jwt.SigningMethodECDSA:
-			if _, ok := k.privKey.Public().(*ecdsa.PublicKey); !ok {
+			pub, ok := k.privKey.Public().(*ecdsa.PublicKey)
+			if !ok || pub.Curve.Params().BitSize != m.CurveBits {
 				continue
 			}
 		case *jwt.SigningMethodEd25519:
@@ -510,14 +626,14 @@ func (tm *TokenManager) getRemoteKey(issuer string) jwt.Keyfunc {
 // ValidateToken validates a JSON Web Token (JWT) signed by one of the local
 // keys.
 func (tm *TokenManager) ValidateToken(t string, opts ...jwt.ParserOption) (*jwt.Token, error) {
-	opts = append(opts, jwt.WithValidMethods([]string{"ES256", "RS256", "EdDSA"}))
+	opts = append(opts, jwt.WithValidMethods(validationAlgorithms))
 	return jwt.ParseWithClaims(t, jwt.MapClaims{}, tm.getKey, opts...)
 }
 
 // ValidateRemoteToken validates a JSON Web Token (JWT) signed by one of the
 // keys of a trusted issuer. The token's iss claim must be that issuer.
 func (tm *TokenManager) ValidateRemoteToken(t, issuer string, opts ...jwt.ParserOption) (*jwt.Token, error) {
-	opts = append(opts, jwt.WithIssuer(issuer), jwt.WithValidMethods([]string{"ES256", "RS256", "EdDSA"}))
+	opts = append(opts, jwt.WithIssuer(issuer), jwt.WithValidMethods(validationAlgorithms))
 	return jwt.ParseWithClaims(t, jwt.MapClaims{}, tm.getRemoteKey(issuer), opts...)
 }
 

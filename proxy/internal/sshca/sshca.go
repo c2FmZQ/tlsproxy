@@ -78,7 +78,8 @@ type Options struct {
 	Name string `yaml:"name"`
 	// KeyType is type of cryptographic key to use with this CA. Valid
 	// values are: ecdsa-p256, ecdsa-p384, ecdsa-p521, ed25519,
-	// rsa-2048, rsa-3072, and rsa-4096.
+	// rsa-2048, rsa-3072, and rsa-4096. It is only used when the CA's key
+	// is created. The default is ecdsa-p384, or ecdsa-p256 with a TPM.
 	KeyType string `yaml:"keyType,omitempty"`
 	// PublicKeyEndpoint is the URL where the CA's public key is published.
 	PublicKeyEndpoint string `yaml:"publicKeyEndpoint"`
@@ -123,7 +124,11 @@ func New(opts Options) (*SSHCA, error) {
 		caFile: "sshca-" + url.PathEscape(opts.Name),
 	}
 	if ca.opts.KeyType == "" {
-		ca.opts.KeyType = "ecdsa-p256"
+		// Not all TPMs support P-384.
+		ca.opts.KeyType = "ecdsa-p384"
+		if ca.opts.TPM != nil {
+			ca.opts.KeyType = "ecdsa-p256"
+		}
 	}
 	ca.opts.Store.CreateEmptyFile(ca.caFile, &certificateAuthority{})
 	if err := ca.initCA(); err != nil {

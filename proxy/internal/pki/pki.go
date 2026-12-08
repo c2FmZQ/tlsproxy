@@ -93,8 +93,14 @@ func (defaultLogger) Errorf(format string, args ...any) {
 type Options struct {
 	// Name is the names of the PKI manager.
 	Name string
-	// KeyType is one of ed25519, rsa-2048, rsa-4096, ecdsa-p256, etc.
-	// Defaults to ecdsa-p256.
+	// KeyType is one of ed25519, rsa-2048, rsa-4096, ecdsa-p384, etc. New
+	// certificates are signed with a CA key of this type. If the CA doesn't
+	// have a key of this type yet, a new key and CA certificate are
+	// created. The CA's other keys are kept to manage the certificates
+	// that they issued.
+	//
+	// When empty, the CA's first key is used. If the CA doesn't exist yet,
+	// a new ecdsa-p384 key is created, or ecdsa-p256 with a TPM.
 	KeyType string
 	// Endpoint is the URL that serves the PKI web pages.
 	Endpoint string
@@ -154,9 +160,6 @@ func New(opts Options) (*PKIManager, error) {
 		opts:    opts,
 		pkiFile: "pki-" + url.PathEscape(opts.Name),
 	}
-	if m.opts.KeyType == "" {
-		m.opts.KeyType = "ecdsa-p256"
-	}
 	m.opts.Store.CreateEmptyFile(m.pkiFile, &certificateAuthority{})
 	if err := m.initCA(); err != nil {
 		return nil, err
@@ -169,22 +172,109 @@ func New(opts Options) (*PKIManager, error) {
 type PKIManager struct {
 	opts    Options
 	pkiFile string
+	// keyType is the type of the CA key that signs new certificates. It is
+	// set by initCA.
+	keyType string
 	mu      sync.Mutex
 	db      *certificateAuthority
 }
 
 type certificateAuthority struct {
-	Name            string
+	Name string
+	// Keys are the CA keys. There is at most one key of each type. Keys[0]
+	// is the CA's first key. The other keys were added when the key type
+	// changed.
+	Keys        []*caKey
+	IssuedCerts []*certificate
+	CRLNumber   int64
+	Revoked     map[string]bool
+	// NumRevocations is incremented every time a cert is revoked.
+	NumRevocations int64
+
+	// Deprecated: PrivateKey, CACert, DelegateKey, DelegateCerts, and
+	// RevocationLists are the CA's key from before the CA could have
+	// multiple keys. They are moved to Keys by migrate() and not used
+	// otherwise.
 	PrivateKey      []byte
 	CACert          *certificate
 	DelegateKey     []byte
 	DelegateCerts   []*certificate
-	IssuedCerts     []*certificate
-	CRLNumber       int64
 	RevocationLists []revocationList
-	Revoked         map[string]bool
-	// NumRevocations is incremented every time a cert is revoked.
-	NumRevocations int64
+}
+
+// caKey is one of the CA's keys, with its self-signed certificate.
+type caKey struct {
+	PrivateKey      []byte
+	CACert          *certificate
+	DelegateKey     []byte
+	DelegateCerts   []*certificate
+	RevocationLists []revocationList
+}
+
+// keyType returns the key type of the CA key, e.g. ecdsa-p384, or an empty
+// string if the CA certificate is missing or invalid.
+func (k *caKey) keyType() string {
+	if k.CACert == nil {
+		return ""
+	}
+	cert, err := k.CACert.parse()
+	if err != nil {
+		return ""
+	}
+	return keyTypeOf(cert.PublicKey)
+}
+
+// keyTypeOf returns the key type of a public key, e.g. ecdsa-p384.
+func keyTypeOf(pub crypto.PublicKey) string {
+	switch pub := pub.(type) {
+	case *ecdsa.PublicKey:
+		return fmt.Sprintf("ecdsa-p%d", pub.Curve.Params().BitSize)
+	case *rsa.PublicKey:
+		return fmt.Sprintf("rsa-%d", pub.N.BitLen())
+	case ed25519.PublicKey:
+		return "ed25519"
+	default:
+		return ""
+	}
+}
+
+// migrate moves the CA key from the deprecated fields to Keys, as the first
+// key. It returns true if anything changed.
+func (ca *certificateAuthority) migrate() bool {
+	if len(ca.PrivateKey) == 0 && ca.CACert == nil {
+		return false
+	}
+	k := &caKey{
+		PrivateKey:      ca.PrivateKey,
+		CACert:          ca.CACert,
+		DelegateKey:     ca.DelegateKey,
+		DelegateCerts:   ca.DelegateCerts,
+		RevocationLists: ca.RevocationLists,
+	}
+	ca.Keys = append([]*caKey{k}, ca.Keys...)
+	ca.PrivateKey = nil
+	ca.CACert = nil
+	ca.DelegateKey = nil
+	ca.DelegateCerts = nil
+	ca.RevocationLists = nil
+	return true
+}
+
+// key returns the CA key of type kt, and its index in ca.Keys. When kt is
+// empty, it returns the first key.
+func (ca *certificateAuthority) key(kt string) (*caKey, int) {
+	if ca == nil || len(ca.Keys) == 0 {
+		return nil, -1
+	}
+	if kt == "" {
+		return ca.Keys[0], 0
+	}
+	for i, k := range ca.Keys {
+		if k.keyType() == kt {
+			return k, i
+		}
+	}
+	return nil, -1
 }
 
 type certificate struct {
@@ -242,9 +332,40 @@ func (m *PKIManager) open() (func(commit bool, errp *error) error, error) {
 	}
 	return func(doCommit bool, errp *error) error {
 		err := commit(doCommit, errp)
-		wipe(m.db.PrivateKey)
+		if m.db != nil {
+			wipe(m.db.PrivateKey)
+			for _, k := range m.db.Keys {
+				wipe(k.PrivateKey)
+			}
+		}
 		return err
 	}, nil
+}
+
+// caURLs returns the IssuingCertificateURL and CRLDistributionPoints for
+// certificates signed by the CA key of type kt, at index idx. The first key
+// uses the configured URLs. The other keys use the same URLs with a keyType
+// query parameter.
+func (m *PKIManager) caURLs(idx int, kt string) (issuing, crl []string) {
+	if idx == 0 {
+		return m.opts.IssuingCertificateURL, m.opts.CRLDistributionPoints
+	}
+	addKeyType := func(in []string) []string {
+		var out []string
+		for _, s := range in {
+			u, err := url.Parse(s)
+			if err != nil {
+				out = append(out, s)
+				continue
+			}
+			q := u.Query()
+			q.Set("keyType", kt)
+			u.RawQuery = q.Encode()
+			out = append(out, u.String())
+		}
+		return out
+	}
+	return addKeyType(m.opts.IssuingCertificateURL), addKeyType(m.opts.CRLDistributionPoints)
 }
 
 func (m *PKIManager) initCA() (retErr error) {
@@ -268,37 +389,77 @@ func (m *PKIManager) initCA() (retErr error) {
 		}
 		changed = true
 	}
-
-	if len(m.db.PrivateKey) == 0 {
-		_, keyBytes, err := m.generateKey(m.opts.KeyType)
-		if err != nil {
-			return err
-		}
-		m.db.PrivateKey = keyBytes
+	if m.db.migrate() {
 		changed = true
 	}
 
+	// Make sure that all the existing keys have a valid CA certificate.
+	for i, k := range m.db.Keys {
+		c, err := m.updateCACert(i, k)
+		if err != nil {
+			return err
+		}
+		changed = changed || c
+	}
+
+	kt := strings.ToLower(m.opts.KeyType)
+	if kt == "" {
+		if k, _ := m.db.key(""); k != nil {
+			kt = k.keyType()
+		} else if m.opts.TPM != nil {
+			// Not all TPMs support P-384.
+			kt = "ecdsa-p256"
+		} else {
+			kt = "ecdsa-p384"
+		}
+	}
+	if k, _ := m.db.key(kt); k == nil {
+		_, keyBytes, err := m.generateKey(kt)
+		if err != nil {
+			return err
+		}
+		k := &caKey{PrivateKey: keyBytes}
+		m.db.Keys = append(m.db.Keys, k)
+		if _, err := m.updateCACert(len(m.db.Keys)-1, k); err != nil {
+			return err
+		}
+		if len(m.db.Keys) > 1 {
+			m.opts.Logger.Errorf("INF PKI %q: created a new %s CA key and certificate (SHA256 fingerprint %s); new certificates are signed with this key", m.opts.Name, kt, k.CACert.SHA256)
+		}
+		changed = true
+	}
+	if k, _ := m.db.key(kt); k == nil {
+		return fmt.Errorf("unexpected key type %q", kt)
+	}
+	m.keyType = kt
+	return commit(changed, nil)
+}
+
+// updateCACert creates or renews the CA certificate of key k, at index idx,
+// when needed. It returns true if the certificate changed. m.mu must be held
+// and the db must be open.
+func (m *PKIManager) updateCACert(idx int, k *caKey) (bool, error) {
 	type privateKey interface {
 		Public() crypto.PublicKey
 	}
-	pk, err := m.parseKeyBytes(m.db.PrivateKey)
+	pk, err := m.parseKeyBytes(k.PrivateKey)
 	if err != nil {
-		return err
+		return false, err
 	}
 	privKey, ok := pk.(privateKey)
 	if !ok {
-		return fmt.Errorf("unexpected private key type %T", pk)
+		return false, fmt.Errorf("unexpected private key type %T", pk)
 	}
 
 	now := time.Now().UTC()
 	var needCert, replaceCert bool
 	var oldCert *x509.Certificate
-	if m.db.CACert == nil {
+	if k.CACert == nil {
 		needCert = true
 	} else {
-		cert, err := m.db.CACert.parse()
+		cert, err := k.CACert.parse()
 		if err != nil {
-			return err
+			return false, err
 		}
 		oldCert = cert
 		if cert.NotBefore.Add(cert.NotAfter.Sub(cert.NotBefore) / 2).Before(now) {
@@ -311,55 +472,56 @@ func (m *PKIManager) initCA() (retErr error) {
 			needCert, replaceCert = true, true
 		}
 	}
-
-	if needCert {
-		sn, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 160))
-		if err != nil {
-			return err
-		}
-		templ := &x509.Certificate{
-			SerialNumber:          sn,
-			Issuer:                pkix.Name{CommonName: m.opts.Name},
-			Subject:               pkix.Name{CommonName: m.opts.Name},
-			NotBefore:             now,
-			NotAfter:              now.Add(caCertLifetime),
-			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-			BasicConstraintsValid: true,
-			IsCA:                  true,
-			MaxPathLenZero:        true,
-			IssuingCertificateURL: m.opts.IssuingCertificateURL,
-			CRLDistributionPoints: m.opts.CRLDistributionPoints,
-			OCSPServer:            m.opts.OCSPServer,
-		}
-		if oldCert != nil {
-			// The key doesn't change. Keep the same SubjectKeyId so
-			// that the AuthorityKeyId of previously issued
-			// certificates still refers to this CA. (The default
-			// derivation changed from SHA-1 to SHA-256 in go 1.25.)
-			templ.SubjectKeyId = oldCert.SubjectKeyId
-		}
-		raw, err := x509.CreateCertificate(rand.Reader, templ, templ, privKey.Public(), privKey)
-		if err != nil {
-			return fmt.Errorf("x509.CreateCertificate: %w", err)
-		}
-		h256 := sha256.Sum256(raw)
-
-		c := &certificate{
-			SHA256:       bytesToHex(h256[:]),
-			SerialNumber: bytesToHex(sn.Bytes()),
-			Raw:          raw,
-		}
-		if old := m.db.CACert; old != nil && replaceCert {
-			m.opts.Logger.Errorf("ERR PKI %q: re-issued the CA certificate with the CRLSign key usage; SHA256 fingerprint %s ➔ %s; clients that pin the CA certificate must be updated", m.opts.Name, old.SHA256, c.SHA256)
-			m.db.IssuedCerts = slices.DeleteFunc(m.db.IssuedCerts, func(ic *certificate) bool {
-				return ic.SHA256 == old.SHA256
-			})
-		}
-		m.db.CACert = c
-		m.db.IssuedCerts = append(m.db.IssuedCerts, c)
-		changed = true
+	if !needCert {
+		return false, nil
 	}
-	return commit(changed, nil)
+
+	sn, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 160))
+	if err != nil {
+		return false, err
+	}
+	issuingURLs, crlURLs := m.caURLs(idx, keyTypeOf(privKey.Public()))
+	templ := &x509.Certificate{
+		SerialNumber:          sn,
+		Issuer:                pkix.Name{CommonName: m.opts.Name},
+		Subject:               pkix.Name{CommonName: m.opts.Name},
+		NotBefore:             now,
+		NotAfter:              now.Add(caCertLifetime),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLenZero:        true,
+		IssuingCertificateURL: issuingURLs,
+		CRLDistributionPoints: crlURLs,
+		OCSPServer:            m.opts.OCSPServer,
+	}
+	if oldCert != nil {
+		// The key doesn't change. Keep the same SubjectKeyId so
+		// that the AuthorityKeyId of previously issued
+		// certificates still refers to this CA. (The default
+		// derivation changed from SHA-1 to SHA-256 in go 1.25.)
+		templ.SubjectKeyId = oldCert.SubjectKeyId
+	}
+	raw, err := x509.CreateCertificate(rand.Reader, templ, templ, privKey.Public(), privKey)
+	if err != nil {
+		return false, fmt.Errorf("x509.CreateCertificate: %w", err)
+	}
+	h256 := sha256.Sum256(raw)
+
+	c := &certificate{
+		SHA256:       bytesToHex(h256[:]),
+		SerialNumber: bytesToHex(sn.Bytes()),
+		Raw:          raw,
+	}
+	if old := k.CACert; old != nil && replaceCert {
+		m.opts.Logger.Errorf("ERR PKI %q: re-issued the CA certificate with the CRLSign key usage; SHA256 fingerprint %s ➔ %s; clients that pin the CA certificate must be updated", m.opts.Name, old.SHA256, c.SHA256)
+		m.db.IssuedCerts = slices.DeleteFunc(m.db.IssuedCerts, func(ic *certificate) bool {
+			return ic.SHA256 == old.SHA256
+		})
+	}
+	k.CACert = c
+	m.db.IssuedCerts = append(m.db.IssuedCerts, c)
+	return true, nil
 }
 
 func (m *PKIManager) generateKey(keyType string) (any, []byte, error) {
@@ -433,39 +595,60 @@ func (m *PKIManager) parseKeyBytes(b []byte) (any, error) {
 
 var errAlreadyRotated = errors.New("already rotated")
 
-// needDelegateRotation returns true if the delegate cert needs to be rotated.
-// m.mu must be held.
-func (m *PKIManager) needDelegateRotation() bool {
-	if len(m.db.DelegateCerts) == 0 {
+// needDelegateRotation returns true if the delegate cert of k needs to be
+// rotated. m.mu must be held.
+func needDelegateRotation(k *caKey) bool {
+	if len(k.DelegateCerts) == 0 {
 		return true
 	}
-	c, err := m.db.DelegateCerts[0].parse()
+	c, err := k.DelegateCerts[0].parse()
 	return err != nil || c.NotBefore.Add(c.NotAfter.Sub(c.NotBefore)/2).Before(time.Now().UTC()) || c.PublicKeyAlgorithm == x509.Ed25519 || c.IsCA
 }
 
-func (m *PKIManager) maybeRotateDelegateCert() error {
+// maybeRotateDelegateCerts rotates the delegate certs of all the CA keys, when
+// needed.
+func (m *PKIManager) maybeRotateDelegateCerts() error {
 	m.mu.Lock()
 	if m.db == nil {
 		m.mu.Unlock()
 		return errors.New("no ca")
 	}
-	if !m.needDelegateRotation() {
-		m.mu.Unlock()
-		return nil
+	type toRotate struct {
+		keyType string
+		caCert  *x509.Certificate
 	}
-	caCert, err := m.db.CACert.parse()
+	var list []toRotate
+	for _, k := range m.db.Keys {
+		if !needDelegateRotation(k) {
+			continue
+		}
+		caCert, err := k.CACert.parse()
+		if err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		list = append(list, toRotate{keyType: keyTypeOf(caCert.PublicKey), caCert: caCert})
+	}
 	m.mu.Unlock()
-	if err != nil {
-		return err
+
+	for _, r := range list {
+		if err := m.rotateDelegateCert(r.keyType, r.caCert); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// rotateDelegateCert creates a new delegate cert for the CA key of type kt.
+func (m *PKIManager) rotateDelegateCert(kt string, caCert *x509.Certificate) error {
 	now := time.Now().UTC()
 
-	kt := m.opts.KeyType
-	if kt == "ed25519" {
+	delegateKT := kt
+	if delegateKT == "ed25519" {
 		// The OCSP code only supports RSA and ECDSA.
-		kt = "ecdsa-p256"
+		delegateKT = "ecdsa-p384"
 	}
-	delegateKey, keyBytes, err := m.generateKey(kt)
+	delegateKey, keyBytes, err := m.generateKey(delegateKT)
 	if err != nil {
 		return err
 	}
@@ -489,21 +672,19 @@ func (m *PKIManager) maybeRotateDelegateCert() error {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageOCSPSigning},
 		BasicConstraintsValid: true,
 		IsCA:                  false,
-		IssuingCertificateURL: m.opts.IssuingCertificateURL,
-		CRLDistributionPoints: m.opts.CRLDistributionPoints,
 		OCSPServer:            m.opts.OCSPServer,
 	}
-	_, err = m.signCertificate(templ, func(c *certificate) error {
+	_, err = m.signCertificate(kt, templ, func(k *caKey, c *certificate) error {
 		// Another request may have rotated the cert in the meantime.
-		if !m.needDelegateRotation() {
+		if !needDelegateRotation(k) {
 			return errAlreadyRotated
 		}
-		m.db.DelegateKey = keyBytes
-		old := m.db.DelegateCerts
-		m.db.DelegateCerts = make([]*certificate, 0, 2)
-		m.db.DelegateCerts = append(m.db.DelegateCerts, c)
+		k.DelegateKey = keyBytes
+		old := k.DelegateCerts
+		k.DelegateCerts = make([]*certificate, 0, 2)
+		k.DelegateCerts = append(k.DelegateCerts, c)
 		if len(old) > 0 {
-			m.db.DelegateCerts = append(m.db.DelegateCerts, old[0])
+			k.DelegateCerts = append(k.DelegateCerts, old[0])
 		}
 		return nil
 	})
@@ -513,9 +694,33 @@ func (m *PKIManager) maybeRotateDelegateCert() error {
 	return err
 }
 
-// RevocationListPEM returns the current revocation list, PEM encoded.
+// RevocationListPEM returns the current revocation lists of all the CA keys,
+// PEM encoded, each preceded by the certificate of the CA key that signed it.
 func (m *PKIManager) RevocationListPEM() ([]byte, error) {
-	cert, crl, err := m.RevocationList()
+	m.mu.Lock()
+	if m.db == nil {
+		m.mu.Unlock()
+		return nil, errNotFound
+	}
+	kts := make([]string, 0, len(m.db.Keys))
+	for _, k := range m.db.Keys {
+		kts = append(kts, k.keyType())
+	}
+	m.mu.Unlock()
+
+	var out []byte
+	for _, kt := range kts {
+		b, err := m.revocationListPEM(kt)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b...)
+	}
+	return out, nil
+}
+
+func (m *PKIManager) revocationListPEM(kt string) ([]byte, error) {
+	cert, crl, err := m.revocationList(kt)
 	if err != nil {
 		return nil, err
 	}
@@ -531,9 +736,15 @@ func (m *PKIManager) RevocationListPEM() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// RevocationList returns the current revocation list.
+// RevocationList returns the current revocation list of the CA's first key.
 func (m *PKIManager) RevocationList() (cert, crl []byte, retErr error) {
-	if err := m.maybeRotateDelegateCert(); err != nil {
+	return m.revocationList("")
+}
+
+// revocationList returns the current revocation list of the CA key of type
+// kt. When kt is empty, it is the CA's first key.
+func (m *PKIManager) revocationList(kt string) (cert, crl []byte, retErr error) {
+	if err := m.maybeRotateDelegateCerts(); err != nil {
 		return nil, nil, err
 	}
 
@@ -551,13 +762,14 @@ func (m *PKIManager) RevocationList() (cert, crl []byte, retErr error) {
 		}
 	}()
 
-	if m.db == nil {
+	k, _ := m.db.key(kt)
+	if k == nil {
 		return nil, nil, errNotFound
 	}
 	now := time.Now().UTC()
 
-	if len(m.db.RevocationLists) > 0 {
-		last := m.db.RevocationLists[len(m.db.RevocationLists)-1]
+	if len(k.RevocationLists) > 0 {
+		last := k.RevocationLists[len(k.RevocationLists)-1]
 		rl, err := x509.ParseRevocationList(last.RawCRL)
 		if err != nil {
 			return nil, nil, err
@@ -569,7 +781,7 @@ func (m *PKIManager) RevocationList() (cert, crl []byte, retErr error) {
 		}
 	}
 
-	signCert, err := m.db.CACert.parse()
+	signCert, err := k.CACert.parse()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -591,6 +803,9 @@ func (m *PKIManager) RevocationList() (cert, crl []byte, retErr error) {
 		if now.After(cert.NotAfter) {
 			continue
 		}
+		if len(m.db.Keys) > 1 && !issuedBy(cert, signCert) {
+			continue
+		}
 		rl.RevokedCertificateEntries = append(rl.RevokedCertificateEntries, x509.RevocationListEntry{
 			SerialNumber:   cert.SerialNumber,
 			RevocationTime: c.Revocation.Time,
@@ -598,7 +813,7 @@ func (m *PKIManager) RevocationList() (cert, crl []byte, retErr error) {
 		})
 	}
 
-	key, err := m.parseKeyBytes(m.db.PrivateKey)
+	key, err := m.parseKeyBytes(k.PrivateKey)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -609,19 +824,27 @@ func (m *PKIManager) RevocationList() (cert, crl []byte, retErr error) {
 	if crl, err = x509.CreateRevocationList(rand.Reader, rl, signCert, signer); err != nil {
 		return nil, nil, err
 	}
-	m.db.RevocationLists = append(m.db.RevocationLists, revocationList{
+	k.RevocationLists = append(k.RevocationLists, revocationList{
 		RawCert:        signCert.Raw,
 		RawCRL:         crl,
 		NumRevocations: m.db.NumRevocations,
 	})
-	if n := len(m.db.RevocationLists) - maxNumCRL; n > 0 {
-		m.db.RevocationLists = m.db.RevocationLists[n:]
+	if n := len(k.RevocationLists) - maxNumCRL; n > 0 {
+		k.RevocationLists = k.RevocationLists[n:]
 	}
 
 	if err := commit(true, nil); err != nil {
 		return nil, nil, err
 	}
 	return signCert.Raw, crl, nil
+}
+
+// issuedBy returns true if cert was signed by ca.
+func issuedBy(cert, ca *x509.Certificate) bool {
+	if len(cert.AuthorityKeyId) > 0 && bytes.Equal(cert.AuthorityKeyId, ca.SubjectKeyId) {
+		return true
+	}
+	return cert.CheckSignatureFrom(ca) == nil
 }
 
 // IsRevoked returns whether the certificate with this serial number of revoked.
@@ -645,7 +868,7 @@ func (m *PKIManager) OCSPResponse(req *ocsp.Request) ([]byte, error) {
 	if !req.HashAlgorithm.Available() {
 		return nil, errors.New("invalid hash algorithm")
 	}
-	if err := m.maybeRotateDelegateCert(); err != nil {
+	if err := m.maybeRotateDelegateCerts(); err != nil {
 		return nil, err
 	}
 
@@ -655,21 +878,50 @@ func (m *PKIManager) OCSPResponse(req *ocsp.Request) ([]byte, error) {
 	if m.db == nil {
 		return nil, errNotFound
 	}
-	caCert, err := m.db.CACert.parse()
-	if err != nil {
-		return nil, err
+
+	// Find the CA key that matches the request. If none matches, the
+	// response is signed by the current key.
+	var k *caKey
+	var caCert *x509.Certificate
+	for _, kk := range m.db.Keys {
+		cert, err := kk.CACert.parse()
+		if err != nil {
+			return nil, err
+		}
+		pubKeyBytes, err := publicKeyFromCert(cert)
+		if err != nil {
+			return nil, err
+		}
+		h := req.HashAlgorithm.New()
+		h.Write(pubKeyBytes)
+		pubKeyHash := h.Sum(nil)
+		h.Reset()
+		h.Write(cert.RawSubject)
+		subjectHash := h.Sum(nil)
+		if bytes.Equal(req.IssuerNameHash, subjectHash) && bytes.Equal(req.IssuerKeyHash, pubKeyHash) {
+			k, caCert = kk, cert
+			break
+		}
 	}
-	delegateCert, err := m.db.DelegateCerts[0].parse()
+	issuerMatch := k != nil
+	if !issuerMatch {
+		if k, _ = m.db.key(m.keyType); k == nil {
+			return nil, errNotFound
+		}
+		var err error
+		if caCert, err = k.CACert.parse(); err != nil {
+			return nil, err
+		}
+	}
+	if len(k.DelegateCerts) == 0 {
+		return nil, errNotFound
+	}
+	delegateCert, err := k.DelegateCerts[0].parse()
 	if err != nil {
 		return nil, err
 	}
 
-	pubKeyBytes, err := publicKeyFromCert(caCert)
-	if err != nil {
-		return nil, err
-	}
-
-	key, err := m.parseKeyBytes(m.db.DelegateKey)
+	key, err := m.parseKeyBytes(k.DelegateKey)
 	if err != nil {
 		return nil, err
 	}
@@ -678,21 +930,25 @@ func (m *PKIManager) OCSPResponse(req *ocsp.Request) ([]byte, error) {
 		return nil, errors.New("invalid private key")
 	}
 
-	h := req.HashAlgorithm.New()
-	h.Write(pubKeyBytes)
-	pubKeyHash := h.Sum(nil)
-	h.Reset()
-	h.Write(caCert.RawSubject)
-	subjectHash := h.Sum(nil)
-
 	snh := bytesToHex(req.SerialNumber.Bytes())
 	idx := slices.IndexFunc(m.db.IssuedCerts, func(c *certificate) bool {
 		return c.SerialNumber == snh
 	})
+	if idx >= 0 && issuerMatch && len(m.db.Keys) > 1 {
+		// A certificate issued by another CA key is a non-issued
+		// certificate for this key.
+		cert, err := m.db.IssuedCerts[idx].parse()
+		if err != nil {
+			return nil, err
+		}
+		if !issuedBy(cert, caCert) {
+			idx = -1
+		}
+	}
 
 	now := time.Now().UTC()
 
-	if bytes.Compare(req.IssuerNameHash, subjectHash[:]) != 0 || bytes.Compare(req.IssuerKeyHash, pubKeyHash[:]) != 0 {
+	if !issuerMatch {
 		return ocsp.CreateResponse(caCert, delegateCert, ocsp.Response{
 			Status:       ocsp.Unknown,
 			SerialNumber: req.SerialNumber,
@@ -780,33 +1036,59 @@ func (m *PKIManager) RevokeCertificate(serialNumber *big.Int, reasonCode int) (r
 	return errNotFound
 }
 
-// CACert returns the CA's certificate.
+// CACert returns the certificate of the CA key that signs new certificates.
 func (m *PKIManager) CACert() (*x509.Certificate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.db == nil {
+	k, _ := m.db.key(m.keyType)
+	if k == nil {
 		return nil, errNotFound
 	}
-	return m.db.CACert.parse()
+	return k.CACert.parse()
+}
+
+// CACerts returns the certificates of all the CA keys. The certificates issued
+// by this CA are signed by one of them.
+func (m *PKIManager) CACerts() ([]*x509.Certificate, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.db == nil || len(m.db.Keys) == 0 {
+		return nil, errNotFound
+	}
+	out := make([]*x509.Certificate, 0, len(m.db.Keys))
+	for _, k := range m.db.Keys {
+		cert, err := k.CACert.parse()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, cert)
+	}
+	return out, nil
 }
 
 // KeyIDs returns the hex-encoded key identifiers that refer to this CA: the
-// SubjectKeyId of the CA certificate, and the AuthorityKeyId of all the
-// certificates it issued. They can differ if the CA certificate was re-issued
+// SubjectKeyId of the CA certificates, and the AuthorityKeyId of all the
+// certificates it issued. They can differ if a CA certificate was re-issued
 // with a different SubjectKeyId.
 func (m *PKIManager) KeyIDs() ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.db == nil {
+	if m.db == nil || len(m.db.Keys) == 0 {
 		return nil, errNotFound
 	}
-	ca, err := m.db.CACert.parse()
-	if err != nil {
-		return nil, err
+	var ids []string
+	for _, k := range m.db.Keys {
+		ca, err := k.CACert.parse()
+		if err != nil {
+			return nil, err
+		}
+		if id := hex.EncodeToString(ca.SubjectKeyId); !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
 	}
-	ids := []string{hex.EncodeToString(ca.SubjectKeyId)}
 	for _, c := range m.db.IssuedCerts {
 		cert, err := c.parse()
 		if err != nil {
@@ -848,8 +1130,14 @@ func (m *PKIManager) ValidateCertificateRequest(csr []byte) (*x509.CertificateRe
 	default:
 		return nil, errors.New("unsupported public key type")
 	}
-	if caCert, err := m.CACert(); err == nil && bytes.Equal(cr.RawSubjectPublicKeyInfo, caCert.RawSubjectPublicKeyInfo) {
-		return nil, errors.New("cannot sign CA public key")
+	caCerts, err := m.CACerts()
+	if err != nil {
+		return nil, err
+	}
+	for _, caCert := range caCerts {
+		if bytes.Equal(cr.RawSubjectPublicKeyInfo, caCert.RawSubjectPublicKeyInfo) {
+			return nil, errors.New("cannot sign CA public key")
+		}
 	}
 	return cr, nil
 }
@@ -878,19 +1166,19 @@ func (m *PKIManager) IssueCertificate(cr *x509.CertificateRequest) (cert []byte,
 		KeyUsage:              x509.KeyUsageDataEncipherment | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		ExtKeyUsage:           eku,
-		IssuingCertificateURL: m.opts.IssuingCertificateURL,
-		CRLDistributionPoints: m.opts.CRLDistributionPoints,
 		OCSPServer:            m.opts.OCSPServer,
 		DNSNames:              cr.DNSNames,
 		EmailAddresses:        cr.EmailAddresses,
 		IPAddresses:           cr.IPAddresses,
 		URIs:                  cr.URIs,
 	}
-	return m.signCertificate(templ, nil)
+	return m.signCertificate(m.keyType, templ, nil)
 }
 
-// signCertificate signs a new certificate.
-func (m *PKIManager) signCertificate(cert *x509.Certificate, next func(*certificate) error) (raw []byte, retErr error) {
+// signCertificate signs a new certificate with the CA key of type kt. It sets
+// the certificate's IssuingCertificateURL and CRLDistributionPoints for that
+// key. If next is set, it is called before the changes are committed.
+func (m *PKIManager) signCertificate(kt string, cert *x509.Certificate, next func(*caKey, *certificate) error) (raw []byte, retErr error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -905,17 +1193,19 @@ func (m *PKIManager) signCertificate(cert *x509.Certificate, next func(*certific
 		}
 	}()
 
-	if m.db == nil {
+	k, idx := m.db.key(kt)
+	if k == nil {
 		return nil, errNotFound
 	}
-	caCert, err := m.db.CACert.parse()
+	caCert, err := k.CACert.parse()
 	if err != nil {
 		return nil, err
 	}
-	key, err := m.parseKeyBytes(m.db.PrivateKey)
+	key, err := m.parseKeyBytes(k.PrivateKey)
 	if err != nil {
 		return nil, err
 	}
+	cert.IssuingCertificateURL, cert.CRLDistributionPoints = m.caURLs(idx, kt)
 
 	if raw, err = x509.CreateCertificate(rand.Reader, cert, caCert, cert.PublicKey, key); err != nil {
 		return nil, fmt.Errorf("x509.CreateCertificate: %v", err)
@@ -930,7 +1220,7 @@ func (m *PKIManager) signCertificate(cert *x509.Certificate, next func(*certific
 	m.db.IssuedCerts = append(m.db.IssuedCerts, c)
 
 	if next != nil {
-		if err := next(c); err != nil {
+		if err := next(k, c); err != nil {
 			return nil, err
 		}
 	}

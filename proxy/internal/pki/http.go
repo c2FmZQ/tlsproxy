@@ -78,37 +78,74 @@ func init() {
 	}
 }
 
-// ServeCACert sends the CA's certificate.
+// ServeCACert sends the CA's certificates. With the keyType query parameter, it
+// sends the certificate of the CA key of that type, and its delegate
+// certificates. Otherwise, it sends the certificates of all the CA keys, the
+// first key first, followed by their delegate certificates.
 func (m *PKIManager) ServeCACert(w http.ResponseWriter, req *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.db == nil || m.db.CACert == nil {
+	if m.db == nil || len(m.db.Keys) == 0 {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	keys := m.db.Keys
+	if kt := req.URL.Query().Get("keyType"); kt != "" {
+		k, _ := m.db.key(strings.ToLower(kt))
+		if k == nil {
+			http.NotFound(w, req)
+			return
+		}
+		keys = []*caKey{k}
+	}
+	var certs []*certificate
+	for _, k := range keys {
+		certs = append(certs, k.CACert)
+	}
+	for _, k := range keys {
+		certs = append(certs, k.DelegateCerts...)
+	}
 	w.Header().Set("cache-control", "public, max-age=86400")
+	var out []byte
 	if strings.HasSuffix(req.URL.Path, ".pem") {
 		w.Header().Set("content-type", "application/x-pem-file")
-		out := m.db.CACert.pem()
-		for _, c := range m.db.DelegateCerts {
+		for _, c := range certs {
 			out = append(out, c.pem()...)
 		}
 		etag(w, req, out)
 		return
 	}
 	w.Header().Set("content-type", "application/x-x509-ca-cert")
-	out := slices.Clone(m.db.CACert.Raw)
-	for _, c := range m.db.DelegateCerts {
+	for _, c := range certs {
 		out = append(out, c.Raw...)
 	}
 	etag(w, req, out)
 }
 
-// ServeCRL sends the revocation list.
+// ServeCRL sends the revocation list. With the keyType query parameter, it
+// sends the revocation list of the CA key of that type. Otherwise, the PEM
+// format (.pem) has the revocation lists of all the CA keys, and the DER format
+// has the revocation list of the CA's first key, because DER can only hold one.
 func (m *PKIManager) ServeCRL(w http.ResponseWriter, req *http.Request) {
+	kt := strings.ToLower(req.URL.Query().Get("keyType"))
+	if kt != "" {
+		m.mu.Lock()
+		k, _ := m.db.key(kt)
+		m.mu.Unlock()
+		if k == nil {
+			http.NotFound(w, req)
+			return
+		}
+	}
 	w.Header().Set("cache-control", "public, max-age=1800")
 	if strings.HasSuffix(req.URL.Path, ".pem") {
-		b, err := m.RevocationListPEM()
+		var b []byte
+		var err error
+		if kt == "" {
+			b, err = m.RevocationListPEM()
+		} else {
+			b, err = m.revocationListPEM(kt)
+		}
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
@@ -117,7 +154,7 @@ func (m *PKIManager) ServeCRL(w http.ResponseWriter, req *http.Request) {
 		etag(w, req, b)
 		return
 	}
-	_, b, err := m.RevocationList()
+	_, b, err := m.revocationList(kt)
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -254,11 +291,12 @@ func (m *PKIManager) ServeCertificateManagement(w http.ResponseWriter, req *http
 		currentSN = bytesToHex(req.TLS.PeerCertificates[0].SerialNumber.Bytes())
 	}
 
-	if m.db == nil || m.db.CACert == nil {
+	k, _ := m.db.key(m.keyType)
+	if k == nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	caCert, err := m.db.CACert.parse()
+	caCert, err := k.CACert.parse()
 	if err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -540,7 +578,7 @@ func (m *PKIManager) handleStaticFile(w http.ResponseWriter, req *http.Request) 
 func (m *PKIManager) findCert(sn string) (*x509.Certificate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.db == nil || m.db.CACert == nil {
+	if m.db == nil || len(m.db.Keys) == 0 {
 		return nil, errNotFound
 	}
 	i := slices.IndexFunc(m.db.IssuedCerts, func(c *certificate) bool {

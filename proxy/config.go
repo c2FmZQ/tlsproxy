@@ -690,6 +690,12 @@ type ConfigPKI struct {
 	// KeyType is type of cryptographic key to use with this CA. Valid
 	// values are: ecdsa-p224, ecdsa-p256, ecdsa-p384, ecdsa-p521, ed25519,
 	// rsa-2048, rsa-3072, and rsa-4096.
+	//
+	// New certificates are signed with a CA key of this type. When the
+	// value changes, a new CA key and certificate are created, and the
+	// existing keys are kept to manage the certificates that they issued.
+	// The default is the type of the CA's first key. For a new CA, it is
+	// ecdsa-p384, or ecdsa-p256 with hwBacked.
 	KeyType string `yaml:"keyType,omitempty"`
 	// IssuingCertificateURLs is a list of URLs that return the X509
 	// certificate of the CA.
@@ -732,7 +738,8 @@ type ConfigSSHCertificateAuthority struct {
 	Name string `yaml:"name"`
 	// KeyType is type of cryptographic key to use with this CA. Valid
 	// values are: ecdsa-p256, ecdsa-p384, ecdsa-p521, ed25519,
-	// rsa-2048, rsa-3072, and rsa-4096.
+	// rsa-2048, rsa-3072, and rsa-4096. It is only used when the CA's key
+	// is created. The default is ecdsa-p384, or ecdsa-p256 with hwBacked.
 	KeyType string `yaml:"keyType,omitempty"`
 	// PublicKeyEndpoint is the URL where the CA's public key is published.
 	PublicKeyEndpoint string `yaml:"publicKeyEndpoint"`
@@ -833,6 +840,10 @@ type BackendSSO struct {
 	// GenerateIDTokens indicates that the proxy should generate ID tokens
 	// for authenticated users.
 	GenerateIDTokens bool `yaml:"generateIdTokens,omitempty"`
+	// IDTokenAlgorithm is the algorithm used to sign the ID tokens when
+	// GenerateIDTokens is true. Valid values are ES256, ES384, RS256, and
+	// EdDSA. The default is ES256. EdDSA is not available with hwBacked.
+	IDTokenAlgorithm string `yaml:"idTokenAlgorithm,omitempty"`
 	// LocalOIDCServer is used to configure a local OpenID Provider to
 	// authenticate users with backend services that support OpenID Connect.
 	LocalOIDCServer *LocalOIDCServer `yaml:"localOIDCServer,omitempty"`
@@ -951,6 +962,14 @@ type LocalOIDCServer struct {
 	RewriteRules []*LocalOIDCRewriteRule `yaml:"rewriteRules,omitempty"`
 	// Scopes is a list of scopes that may be requested by clients.
 	Scopes Strings `yaml:"scopes,flow,omitempty"`
+	// IDTokenAlgorithm is the algorithm used to sign ID tokens. Valid
+	// values are ES256, ES384, RS256, and EdDSA. The default is RS256.
+	// EdDSA is not available with hwBacked.
+	IDTokenAlgorithm string `yaml:"idTokenAlgorithm,omitempty"`
+	// AccessTokenAlgorithm is the algorithm used to sign access tokens.
+	// Valid values are ES256, ES384, RS256, and EdDSA. The default is
+	// ES256. EdDSA is not available with hwBacked.
+	AccessTokenAlgorithm string `yaml:"accessTokenAlgorithm,omitempty"`
 }
 
 // LocalOIDCClient contains the parameters of one OIDC client that is allowed
@@ -1410,7 +1429,16 @@ func (cfg *Config) Check() error {
 				be.SSO.LegacyACL = nil
 			}
 
+			if err := checkTokenAlgorithm(be.SSO.IDTokenAlgorithm, cfg.HWBacked); err != nil {
+				return fmt.Errorf("backend[%d].SSO.IDTokenAlgorithm: %w", i, err)
+			}
 			if be.SSO.LocalOIDCServer != nil {
+				if err := checkTokenAlgorithm(be.SSO.LocalOIDCServer.IDTokenAlgorithm, cfg.HWBacked); err != nil {
+					return fmt.Errorf("backend[%d].SSO.LocalOIDCServer.IDTokenAlgorithm: %w", i, err)
+				}
+				if err := checkTokenAlgorithm(be.SSO.LocalOIDCServer.AccessTokenAlgorithm, cfg.HWBacked); err != nil {
+					return fmt.Errorf("backend[%d].SSO.LocalOIDCServer.AccessTokenAlgorithm: %w", i, err)
+				}
 				for j, client := range be.SSO.LocalOIDCServer.Clients {
 					if client.ID == "" {
 						return fmt.Errorf("backend[%d].SSO.LocalOIDCServer.Clients[%d].ID must be set", i, j)
@@ -1710,4 +1738,36 @@ func validDNSNamePattern(p string) bool {
 		}
 	}
 	return true
+}
+
+// usesTokenAlgorithm returns true if alg is configured to sign tokens on any
+// backend.
+func (cfg *Config) usesTokenAlgorithm(alg string) bool {
+	for _, be := range cfg.Backends {
+		if be.SSO == nil {
+			continue
+		}
+		if be.SSO.GenerateIDTokens && be.SSO.IDTokenAlgorithm == alg {
+			return true
+		}
+		if ls := be.SSO.LocalOIDCServer; ls != nil && (ls.IDTokenAlgorithm == alg || ls.AccessTokenAlgorithm == alg) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkTokenAlgorithm returns an error if alg is not a valid algorithm to sign
+// tokens. An empty value means the default.
+func checkTokenAlgorithm(alg string, hwBacked *bool) error {
+	if alg == "" {
+		return nil
+	}
+	if !slices.Contains(tokenmanager.SigningAlgorithms, alg) {
+		return fmt.Errorf("invalid value %q, must be one of %s", alg, strings.Join(tokenmanager.SigningAlgorithms, ", "))
+	}
+	if alg == "EdDSA" && hwBacked != nil && *hwBacked {
+		return fmt.Errorf("%q is not available with hwBacked", alg)
+	}
+	return nil
 }

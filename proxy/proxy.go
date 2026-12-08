@@ -324,6 +324,11 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 	if err := cfg.Check(); err != nil {
 		return err
 	}
+	if cfg.usesTokenAlgorithm("ES384") {
+		if err := p.tokenManager.EnableES384(); err != nil {
+			return fmt.Errorf("ES384: %w", err)
+		}
+	}
 	if p.cfg != nil {
 		log.Printf("INF Configuration changed")
 		p.recordEvent("config change")
@@ -611,15 +616,17 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 
 			if ls := be.SSO.LocalOIDCServer; ls != nil {
 				opts := oidc.ServerOptions{
-					CookieManager:  be.SSO.cm,
-					PathPrefix:     ls.PathPrefix,
-					TokenLifetime:  ls.TokenLifetime,
-					ACLMatcher:     aclMatcher.emailMatches,
-					GroupsForEmail: aclMatcher.groupsForEmail,
-					Clients:        make([]oidc.Client, 0, len(ls.Clients)),
-					Scopes:         ls.Scopes,
-					EventRecorder:  er,
-					Logger:         be.extLogger(),
+					CookieManager:        be.SSO.cm,
+					PathPrefix:           ls.PathPrefix,
+					TokenLifetime:        ls.TokenLifetime,
+					ACLMatcher:           aclMatcher.emailMatches,
+					GroupsForEmail:       aclMatcher.groupsForEmail,
+					Clients:              make([]oidc.Client, 0, len(ls.Clients)),
+					Scopes:               ls.Scopes,
+					EventRecorder:        er,
+					IDTokenAlgorithm:     ls.IDTokenAlgorithm,
+					AccessTokenAlgorithm: ls.AccessTokenAlgorithm,
+					Logger:               be.extLogger(),
 				}
 				for _, client := range ls.Clients {
 					var acl *[]string
@@ -700,7 +707,7 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 					be.clientCAs = x509.NewCertPool()
 				}
 				if m, ok := pkis[n]; ok {
-					ca, err := m.CACert()
+					cas, err := m.CACerts()
 					if err != nil {
 						return err
 					}
@@ -711,7 +718,9 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 					for _, id := range ids {
 						be.pkiMap[id] = m
 					}
-					be.clientCAs.AddCert(ca)
+					for _, ca := range cas {
+						be.clientCAs.AddCert(ca)
+					}
 					continue
 				}
 				if err := loadCerts(be.clientCAs, n); err != nil {
@@ -773,7 +782,7 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 				be.forwardRootCAs = x509.NewCertPool()
 			}
 			if m, ok := pkis[n]; ok {
-				ca, err := m.CACert()
+				cas, err := m.CACerts()
 				if err != nil {
 					return err
 				}
@@ -784,7 +793,9 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 				for _, id := range ids {
 					be.pkiMap[id] = m
 				}
-				be.forwardRootCAs.AddCert(ca)
+				for _, ca := range cas {
+					be.forwardRootCAs.AddCert(ca)
+				}
 				continue
 			}
 			if err := loadCerts(be.forwardRootCAs, n); err != nil {
@@ -804,7 +815,7 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 					po.forwardRootCAs = x509.NewCertPool()
 				}
 				if m, ok := pkis[n]; ok {
-					ca, err := m.CACert()
+					cas, err := m.CACerts()
 					if err != nil {
 						return err
 					}
@@ -815,7 +826,9 @@ func (p *Proxy) Reconfigure(cfg *Config) error {
 					for _, id := range ids {
 						be.pkiMap[id] = m
 					}
-					po.forwardRootCAs.AddCert(ca)
+					for _, ca := range cas {
+						po.forwardRootCAs.AddCert(ca)
+					}
 					continue
 				}
 				if err := loadCerts(po.forwardRootCAs, n); err != nil {

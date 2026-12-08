@@ -163,11 +163,11 @@ func (be *Backend) checkCookies(w http.ResponseWriter, req *http.Request) (claim
 		return authClaims, tokenHash, false, true
 	}
 
-	if err := be.SSO.cm.ValidateIDTokenCookie(req, authToken); err == nil {
+	if err := be.SSO.cm.ValidateIDTokenCookie(req, authToken, be.SSO.IDTokenAlgorithm); err == nil {
 		// Token is already set, and is valid.
 		return authClaims, tokenHash, false, true
 	}
-	if err := be.SSO.cm.SetIDTokenCookie(w, req, authClaims, be.aclMatcher.groupsForEmail(email)); err != nil {
+	if err := be.SSO.cm.SetIDTokenCookie(w, req, authClaims, be.aclMatcher.groupsForEmail(email), be.SSO.IDTokenAlgorithm); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return nil, "", false, false
 	}

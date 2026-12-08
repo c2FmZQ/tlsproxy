@@ -73,13 +73,13 @@ func TestNewPKIManager(t *testing.T) {
 	if m.db == nil {
 		t.Fatal("pki.example.com doesn't exist")
 	}
-	if m.db.CACert == nil {
+	if len(m.db.Keys) != 1 || m.db.Keys[0].CACert == nil {
 		t.Fatal("ca cert is not set")
 	}
-	if _, err := x509.ParseCertificate(m.db.CACert.Raw); err != nil {
+	if _, err := x509.ParseCertificate(m.db.Keys[0].CACert.Raw); err != nil {
 		t.Errorf("x509.ParseCertificate: %v", err)
 	}
-	t.Logf("CERT: %s", m.db.CACert.pem())
+	t.Logf("CERT: %s", m.db.Keys[0].CACert.pem())
 }
 
 func TestIssueRevoke(t *testing.T) {
@@ -91,6 +91,7 @@ func TestIssueRevoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tpm.New: %v", err)
 	}
+	defer tpmSim.Close()
 	for _, tc := range []struct {
 		name string
 		tpm  *tpm.TPM
@@ -243,7 +244,7 @@ func TestConcurrentRevocationList(t *testing.T) {
 	wg.Wait()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if got, want := len(m.db.DelegateCerts), 1; got != want {
+	if got, want := len(m.db.Keys[0].DelegateCerts), 1; got != want {
 		t.Errorf("len(DelegateCerts) = %d, want %d", got, want)
 	}
 }
@@ -432,7 +433,7 @@ func newCACertForTest(t *testing.T, m *PKIManager, ku x509.KeyUsage, skid []byte
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	pk, err := m.parseKeyBytes(m.db.PrivateKey)
+	pk, err := m.parseKeyBytes(m.db.Keys[0].PrivateKey)
 	if err != nil {
 		t.Fatalf("parseKeyBytes: %v", err)
 	}
@@ -454,7 +455,7 @@ func newCACertForTest(t *testing.T, m *PKIManager, ku x509.KeyUsage, skid []byte
 	}
 	h := sha256.Sum256(raw)
 	c := &certificate{SHA256: bytesToHex(h[:]), SerialNumber: bytesToHex(big.NewInt(serial).Bytes()), Raw: raw}
-	m.db.CACert = c
+	m.db.Keys[0].CACert = c
 	m.db.IssuedCerts = append(m.db.IssuedCerts, c)
 	if err := commit(true, &err); err != nil {
 		t.Fatalf("commit: %v", err)

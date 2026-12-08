@@ -125,6 +125,12 @@ type ServerOptions struct {
 	Clients        []Client
 	Scopes         []string
 	RewriteRules   []RewriteRule
+	// IDTokenAlgorithm is the signing algorithm of ID tokens. Defaults to
+	// RS256.
+	IDTokenAlgorithm string
+	// AccessTokenAlgorithm is the signing algorithm of access tokens.
+	// Defaults to ES256.
+	AccessTokenAlgorithm string
 
 	EventRecorder EventRecorder
 	Logger        interface {
@@ -151,6 +157,12 @@ func (defaultLogger) Errorf(format string, args ...any) {
 func NewServer(opts ServerOptions) *ProviderServer {
 	if opts.Logger == nil {
 		opts.Logger = defaultLogger{}
+	}
+	if opts.IDTokenAlgorithm == "" {
+		opts.IDTokenAlgorithm = "RS256"
+	}
+	if opts.AccessTokenAlgorithm == "" {
+		opts.AccessTokenAlgorithm = "ES256"
 	}
 	return &ProviderServer{
 		opts:         opts,
@@ -232,6 +244,14 @@ func (s *ProviderServer) vacuum() {
 	}
 }
 
+func idTokenAlgs(alg string) []string {
+	algs := []string{"RS256", "ES256"}
+	if !slices.Contains(algs, alg) {
+		algs = append(algs, alg)
+	}
+	return algs
+}
+
 func (s *ProviderServer) ServeConfig(w http.ResponseWriter, req *http.Request) {
 	host := req.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -250,12 +270,12 @@ func (s *ProviderServer) ServeConfig(w http.ResponseWriter, req *http.Request) {
 		SubjectTypesSupported: []string{
 			"public",
 		},
-		IDTokenSigningAlgValuesSupported: []string{
-			"RS256",
-			"ES256",
-		},
-		ScopesSupported:               s.opts.Scopes,
-		CodeChallengeMethodsSupported: []string{"S256", "plain"},
+		// RS256 is listed first because it is required by the spec.
+		// ES256 was always listed. The configured algorithm, if
+		// different, is added.
+		IDTokenSigningAlgValuesSupported: idTokenAlgs(s.opts.IDTokenAlgorithm),
+		ScopesSupported:                  s.opts.Scopes,
+		CodeChallengeMethodsSupported:    []string{"S256", "plain"},
 		ClaimsSupported: []string{
 			"aud",
 			"email",
@@ -364,7 +384,7 @@ func (s *ProviderServer) ServeAuthorization(w http.ResponseWriter, req *http.Req
 
 		s.applyRewriteRules(s.opts.RewriteRules, userClaims, claims)
 
-		accessToken, err := s.opts.CookieManager.MintToken(claims, ttl, cookiemanager.AudienceForToken(req), "ES256")
+		accessToken, err := s.opts.CookieManager.MintToken(claims, ttl, cookiemanager.AudienceForToken(req), s.opts.AccessTokenAlgorithm)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
@@ -375,7 +395,7 @@ func (s *ProviderServer) ServeAuthorization(w http.ResponseWriter, req *http.Req
 			groups = s.opts.GroupsForEmail(email)
 		}
 
-		idToken, err := s.opts.CookieManager.MintToken(s.opts.CookieManager.IDClaims(claims, groups), ttl, data.clientID, "RS256")
+		idToken, err := s.opts.CookieManager.MintToken(s.opts.CookieManager.IDClaims(claims, groups), ttl, data.clientID, s.opts.IDTokenAlgorithm)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return

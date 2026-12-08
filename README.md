@@ -230,6 +230,7 @@ Each `Backend` object defines a service and its behavior:
     *   `htmlMessage`: String. HTML message displayed on permission denied screen (not escaped).
     *   `setUserIdHeader`: Boolean. Sets `x-tlsproxy-user-id` header with user's email.
     *   `generateIdTokens`: Boolean. Generates ID tokens for authenticated users.
+    *   `idTokenAlgorithm`: (Optional) String. Signing algorithm of the ID tokens generated with `generateIdTokens`: `ES256` (default), `ES384`, `RS256`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`, and `ES384` requires a TPM that supports ECDSA P-384.
     *   `localOIDCServer`: Object. Configures a local OpenID Provider.
 *   `exportJwks`: (Optional) String. Path to export the proxy's JSON Web Key Set.
 *   `alpnProtos`: (Optional) List of strings. ALPN protocols supported by this backend.
@@ -300,6 +301,8 @@ The paths can be prefixed using the `pathPrefix` field.
 *   `clients`: (Required) List of `LocalOIDCClient` objects. Defines the OIDC clients that are allowed to connect.
 *   `rewriteRules`: (Optional) List of `LocalOIDCRewriteRule` objects. Defines rules to rewrite claims in the ID token.
 *   `scopes`: (Optional) List of strings. A list of scopes that may be requested by clients.
+*   `idTokenAlgorithm`: (Optional) String. Signing algorithm of the ID tokens: `RS256` (default), `ES256`, `ES384`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`, and `ES384` requires a TPM that supports ECDSA P-384.
+*   `accessTokenAlgorithm`: (Optional) String. Signing algorithm of the access tokens: `ES256` (default), `ES384`, `RS256`, or `EdDSA`. `EdDSA` isn't available with `hwBacked`, and `ES384` requires a TPM that supports ECDSA P-384.
 
 ##### LocalOIDCClient Object
 
@@ -485,7 +488,7 @@ backends:
 Defines a local Certificate Authority:
 
 *   `name`: String. Name of the CA.
-*   `keyType`: String. Cryptographic key type (e.g., `ecdsa-p256`, `rsa-2048`).
+*   `keyType`: (Optional) String. Cryptographic key type of the CA key that signs new certificates, e.g. `ecdsa-p384` or `rsa-2048`. New CAs default to `ecdsa-p384`, or `ecdsa-p256` with `hwBacked`. Existing CAs default to the type of their original key. When `keyType` changes, a new CA key and certificate are created for the new type, and the existing keys are kept: certificates they issued remain valid, and can still be revoked and checked with OCSP. Install the new CA certificate where the CA is trusted. Certificates signed by a key other than the CA's first key have `?keyType=<type>` appended to their `issuingCertificateUrls` and `crlDistributionPoints`. Without that parameter, the CA certificate endpoint serves all the CA certificates, and the CRL endpoint serves the CRLs of all the keys in PEM format (URLs ending with `.pem`), or the first key's CRL in DER format, which can only hold one.
 *   `issuingCertificateUrls`: List of strings. URLs for CA's X509 certificate.
 *   `crlDistributionPoints`: List of strings. URLs for Certificate Revocation List.
 *   `ocspServers`: List of strings. URLs for OCSP.
@@ -500,7 +503,7 @@ Defines a local Certificate Authority:
 Defines a local SSH Certificate Authority:
 
 *   `name`: String. Name of the CA.
-*   `keyType`: String. Cryptographic key type.
+*   `keyType`: (Optional) String. Cryptographic key type, used when the CA's key is created. Defaults to `ecdsa-p384`, or `ecdsa-p256` with `hwBacked`. Existing keys are not changed.
 *   `publicKeyEndpoint`: String. URL where CA's public key is published.
 *   `certificateEndpoint`: String. URL where certificates are issued.
 *   `maximumCertificateLifetime`: Duration. Maximum certificate lifetime.

@@ -1,5 +1,34 @@
 # TLSPROXY Release Notes
 
+## next
+
+### :warning: Breaking changes
+
+* The PKI certificate authority data is converted to a new format, which holds multiple keys, the first time this
+  version runs. Older versions can't read the CA key from the new format: after a downgrade, they would create a new
+  CA key and certificate, and the original CA key is lost, even after upgrading again.
+* PKI `keyType` now applies to existing CAs. Previously, it was ignored once the CA existed. If the configured
+  `keyType` differs from the type of the existing CA key, a new CA key and certificate are created on upgrade, and new
+  certificates are signed with them. Install the new CA certificate where the CA is trusted, or set `keyType` to the
+  type of the existing key.
+
+### :star2: New features
+
+* The default signature key type changes from ECDSA P-256 to ECDSA P-384 for new PKI and SSH certificate authorities,
+  except with `hwBacked`, because not all TPMs support P-384. Existing CAs keep their keys.
+* PKI certificate authorities can have multiple keys. When `keyType` changes, a new CA key and certificate are
+  created, and new certificates are signed with them. The existing keys are kept: the certificates that they issued
+  remain valid, and can still be revoked and checked with OCSP and CRLs. Certificates signed by a key other than the
+  CA's first key have `?keyType=<type>` appended to their CA certificate and CRL URLs. When `keyType` isn't set, the
+  type of the CA's existing key is used. The PEM CRL URLs without `?keyType=` serve the CRLs of all the keys.
+* The PKI certificate management page selects ECDSA P-384 by default for new keys.
+* JWT signing keys now include ECDSA P-384 keys (`ES384`), in addition to the existing keys. With `hwBacked`, they
+  are only created when `ES384` is configured, and the TPM must support P-384: otherwise, the configuration is
+  rejected.
+* New options to choose the token signing algorithms of each backend: `sso.idTokenAlgorithm` (default `ES256`),
+  `sso.localOIDCServer.idTokenAlgorithm` (default `RS256`), and `sso.localOIDCServer.accessTokenAlgorithm` (default
+  `ES256`). Valid values are `ES256`, `ES384`, `RS256`, and `EdDSA` (not with `hwBacked`).
+
 ## v0.28.0
 
 ### :star2: New features
