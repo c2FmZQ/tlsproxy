@@ -13,7 +13,7 @@ require (
 	github.com/c2FmZQ/http3-go v0.66.0
 	github.com/c2FmZQ/quic-api v0.66.0
 	github.com/c2FmZQ/storage v0.3.4
-	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261202163532-f07e0cb915fc
+	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261208155513-1b8515031a57
 	github.com/c2FmZQ/tpm v0.6.0
 	github.com/c2FmZQ/webauthn v0.1.0
 	github.com/c2FmZQ/websocket v0.1.0
@@ -26,12 +26,12 @@ require (
 	github.com/pires/go-proxyproto v0.16.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/russellhaering/goxmldsig v1.6.1
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/time v0.16.0
 	gopkg.in/yaml.v3 v3.0.1
-	software.sslmate.com/src/go-pkcs12 v0.7.4
+	software.sslmate.com/src/go-pkcs12 v0.8.0
 )
 
 require (

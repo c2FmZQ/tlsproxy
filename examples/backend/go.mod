@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/blend/go-sdk v1.20240719.1
 	github.com/c2FmZQ/tlsproxy v0.26.8
-	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261202163532-f07e0cb915fc
+	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261208155513-1b8515031a57
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/hashicorp/go-retryablehttp v0.7.8
 	github.com/quic-go/quic-go v0.66.0
@@ -15,7 +15,7 @@ require (
 	github.com/golang-jwt/jwt/v4 v4.5.2 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect

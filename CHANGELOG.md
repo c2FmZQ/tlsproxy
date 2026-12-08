@@ -29,6 +29,14 @@
   `sso.localOIDCServer.idTokenAlgorithm` (default `RS256`), and `sso.localOIDCServer.accessTokenAlgorithm` (default
   `ES256`). Valid values are `ES256`, `ES384`, `RS256`, and `EdDSA` (not with `hwBacked`).
 
+### :wrench: Misc
+
+* Update go: 1.27.5
+* Update go dependencies:
+  * upgraded github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261202163532-f07e0cb915fc => v0.0.0-20261208155513-1b8515031a57
+  * upgraded golang.org/x/crypto v0.59.0 => v0.60.0
+  * upgraded software.sslmate.com/src/go-pkcs12 v0.7.4 => v0.8.0
+
 ## v0.28.0
 
 ### :star2: New features
