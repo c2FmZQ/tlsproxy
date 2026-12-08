@@ -30,6 +30,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -37,6 +38,8 @@ import (
 
 	"github.com/c2FmZQ/storage"
 	"github.com/c2FmZQ/storage/crypto"
+	"github.com/c2FmZQ/tpm"
+	"github.com/google/go-tpm-tools/simulator"
 	"golang.org/x/crypto/ocsp"
 )
 
@@ -132,6 +135,28 @@ func TestDefaultKeyType(t *testing.T) {
 		t.Fatalf("CACert: %v", err)
 	}
 	if got, want := keyTypeOf(ca.PublicKey), "ecdsa-p384"; got != want {
+		t.Errorf("key type = %q, want %q", got, want)
+	}
+}
+
+func TestDefaultKeyTypeTPM(t *testing.T) {
+	rwc, err := simulator.Get()
+	if err != nil {
+		t.Fatalf("simulator.Get: %v", err)
+	}
+	tpmSim, err := tpm.New(tpm.WithTPM(rwc))
+	if err != nil {
+		t.Fatalf("tpm.New: %v", err)
+	}
+	defer tpmSim.Close()
+
+	// Not all TPMs support P-384, so the default is P-256 with a TPM.
+	m := newPKI(t, tpmSim)
+	ca, err := m.CACert()
+	if err != nil {
+		t.Fatalf("CACert: %v", err)
+	}
+	if got, want := keyTypeOf(ca.PublicKey), "ecdsa-p256"; got != want {
 		t.Errorf("key type = %q, want %q", got, want)
 	}
 }
@@ -271,7 +296,47 @@ func TestKeyTypeChange(t *testing.T) {
 		t.Errorf("crl3.Number = %v, crl1.Number = %v, want increasing", crl3.Number, crl1.Number)
 	}
 
+	// Without keyType, the PEM CRL has the CRLs of all the keys, each
+	// preceded by its CA cert.
 	w := httptest.NewRecorder()
+	m3.ServeCRL(w, httptest.NewRequest(http.MethodGet, "https://pki.example.com/crl.pem", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("ServeCRL(crl.pem) = %d", w.Code)
+	}
+	var blocks []*pem.Block
+	for rest := w.Body.Bytes(); ; {
+		var b *pem.Block
+		if b, rest = pem.Decode(rest); b == nil {
+			break
+		}
+		blocks = append(blocks, b)
+	}
+	if len(blocks) != 4 {
+		t.Fatalf("crl.pem has %d PEM blocks, want 4", len(blocks))
+	}
+	for i, want := range []struct {
+		ca   *x509.Certificate
+		leaf *x509.Certificate
+	}{{ca1, leaf1}, {ca3, leaf3}} {
+		if blocks[2*i].Type != "CERTIFICATE" || !bytes.Equal(blocks[2*i].Bytes, want.ca.Raw) {
+			t.Errorf("crl.pem block %d isn't the CA cert", 2*i)
+		}
+		if blocks[2*i+1].Type != "X509 CRL" {
+			t.Fatalf("crl.pem block %d type = %q", 2*i+1, blocks[2*i+1].Type)
+		}
+		rl, err := x509.ParseRevocationList(blocks[2*i+1].Bytes)
+		if err != nil {
+			t.Fatalf("ParseRevocationList: %v", err)
+		}
+		if err := rl.CheckSignatureFrom(want.ca); err != nil {
+			t.Errorf("crl.pem CRL %d: CheckSignatureFrom: %v", i, err)
+		}
+		if !crlHasSerial(rl, want.leaf) {
+			t.Errorf("crl.pem CRL %d doesn't have its revoked leaf", i)
+		}
+	}
+
+	w = httptest.NewRecorder()
 	m3.ServeCRL(w, httptest.NewRequest(http.MethodGet, "https://pki.example.com/crl?keyType=rsa-2048", nil))
 	if w.Code != http.StatusNotFound {
 		t.Errorf("ServeCRL(rsa-2048) = %d, want 404", w.Code)

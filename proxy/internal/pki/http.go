@@ -123,8 +123,9 @@ func (m *PKIManager) ServeCACert(w http.ResponseWriter, req *http.Request) {
 }
 
 // ServeCRL sends the revocation list. With the keyType query parameter, it
-// sends the revocation list of the CA key of that type. Otherwise, it sends the
-// revocation list of the CA's first key.
+// sends the revocation list of the CA key of that type. Otherwise, the PEM
+// format (.pem) has the revocation lists of all the CA keys, and the DER format
+// has the revocation list of the CA's first key, because DER can only hold one.
 func (m *PKIManager) ServeCRL(w http.ResponseWriter, req *http.Request) {
 	kt := strings.ToLower(req.URL.Query().Get("keyType"))
 	if kt != "" {
@@ -138,7 +139,13 @@ func (m *PKIManager) ServeCRL(w http.ResponseWriter, req *http.Request) {
 	}
 	w.Header().Set("cache-control", "public, max-age=1800")
 	if strings.HasSuffix(req.URL.Path, ".pem") {
-		b, err := m.revocationListPEM(kt)
+		var b []byte
+		var err error
+		if kt == "" {
+			b, err = m.RevocationListPEM()
+		} else {
+			b, err = m.revocationListPEM(kt)
+		}
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return

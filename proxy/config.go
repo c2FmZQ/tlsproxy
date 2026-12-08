@@ -694,8 +694,8 @@ type ConfigPKI struct {
 	// New certificates are signed with a CA key of this type. When the
 	// value changes, a new CA key and certificate are created, and the
 	// existing keys are kept to manage the certificates that they issued.
-	// The default is the type of the CA's first key, or ecdsa-p384 for a
-	// new CA.
+	// The default is the type of the CA's first key. For a new CA, it is
+	// ecdsa-p384, or ecdsa-p256 with hwBacked.
 	KeyType string `yaml:"keyType,omitempty"`
 	// IssuingCertificateURLs is a list of URLs that return the X509
 	// certificate of the CA.
@@ -739,7 +739,7 @@ type ConfigSSHCertificateAuthority struct {
 	// KeyType is type of cryptographic key to use with this CA. Valid
 	// values are: ecdsa-p256, ecdsa-p384, ecdsa-p521, ed25519,
 	// rsa-2048, rsa-3072, and rsa-4096. It is only used when the CA's key
-	// is created. The default is ecdsa-p384.
+	// is created. The default is ecdsa-p384, or ecdsa-p256 with hwBacked.
 	KeyType string `yaml:"keyType,omitempty"`
 	// PublicKeyEndpoint is the URL where the CA's public key is published.
 	PublicKeyEndpoint string `yaml:"publicKeyEndpoint"`
@@ -1747,7 +1747,7 @@ func (cfg *Config) usesTokenAlgorithm(alg string) bool {
 		if be.SSO == nil {
 			continue
 		}
-		if be.SSO.IDTokenAlgorithm == alg {
+		if be.SSO.GenerateIDTokens && be.SSO.IDTokenAlgorithm == alg {
 			return true
 		}
 		if ls := be.SSO.LocalOIDCServer; ls != nil && (ls.IDTokenAlgorithm == alg || ls.AccessTokenAlgorithm == alg) {

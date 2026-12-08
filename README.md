@@ -488,7 +488,7 @@ backends:
 Defines a local Certificate Authority:
 
 *   `name`: String. Name of the CA.
-*   `keyType`: (Optional) String. Cryptographic key type of the CA key that signs new certificates, e.g. `ecdsa-p384` or `rsa-2048`. New CAs default to `ecdsa-p384`. Existing CAs default to the type of their original key. When `keyType` changes, a new CA key and certificate are created for the new type, and the existing keys are kept: certificates they issued remain valid, and can still be revoked and checked with OCSP. Install the new CA certificate where the CA is trusted. Certificates signed by a key other than the CA's first key have `?keyType=<type>` appended to their `issuingCertificateUrls` and `crlDistributionPoints`. Without that parameter, the CRL endpoint serves the first key's CRL, and the CA certificate endpoint serves all the CA certificates.
+*   `keyType`: (Optional) String. Cryptographic key type of the CA key that signs new certificates, e.g. `ecdsa-p384` or `rsa-2048`. New CAs default to `ecdsa-p384`, or `ecdsa-p256` with `hwBacked`. Existing CAs default to the type of their original key. When `keyType` changes, a new CA key and certificate are created for the new type, and the existing keys are kept: certificates they issued remain valid, and can still be revoked and checked with OCSP. Install the new CA certificate where the CA is trusted. Certificates signed by a key other than the CA's first key have `?keyType=<type>` appended to their `issuingCertificateUrls` and `crlDistributionPoints`. Without that parameter, the CA certificate endpoint serves all the CA certificates, and the CRL endpoint serves the CRLs of all the keys in PEM format (URLs ending with `.pem`), or the first key's CRL in DER format, which can only hold one.
 *   `issuingCertificateUrls`: List of strings. URLs for CA's X509 certificate.
 *   `crlDistributionPoints`: List of strings. URLs for Certificate Revocation List.
 *   `ocspServers`: List of strings. URLs for OCSP.
@@ -503,7 +503,7 @@ Defines a local Certificate Authority:
 Defines a local SSH Certificate Authority:
 
 *   `name`: String. Name of the CA.
-*   `keyType`: (Optional) String. Cryptographic key type, used when the CA's key is created. Defaults to `ecdsa-p384`. Existing keys are not changed.
+*   `keyType`: (Optional) String. Cryptographic key type, used when the CA's key is created. Defaults to `ecdsa-p384`, or `ecdsa-p256` with `hwBacked`. Existing keys are not changed.
 *   `publicKeyEndpoint`: String. URL where CA's public key is published.
 *   `certificateEndpoint`: String. URL where certificates are issued.
 *   `maximumCertificateLifetime`: Duration. Maximum certificate lifetime.

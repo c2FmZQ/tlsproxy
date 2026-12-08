@@ -247,19 +247,6 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 		changed = true
 	}
 
-	// The ECDSA P-384 keys were added after the other key types, and with a
-	// TPM, they are only created when ES384 is enabled. Create one right
-	// away if none exists yet, instead of waiting up to 24 hours for the
-	// next rotation.
-	if es384 && !slices.ContainsFunc(keys.Keys, isP384Key) {
-		tk, err := tm.createNewP384TokenKey()
-		if err != nil {
-			return err
-		}
-		keys.Keys = append(keys.Keys, tk)
-		changed = true
-	}
-
 	newest := keys.Keys[len(keys.Keys)-1]
 	now := time.Now().UTC()
 
@@ -273,6 +260,20 @@ func (tm *TokenManager) rotateKeys() (retErr error) {
 	}
 	if keys.Keys[0].CreationTime.Add(7 * 24 * time.Hour).Before(now) {
 		keys.Keys = keys.Keys[1:]
+		changed = true
+	}
+
+	// The ECDSA P-384 keys were added after the other key types, and with a
+	// TPM, they are only created when ES384 is enabled. Create one right
+	// away if none exists, instead of waiting up to 24 hours for the next
+	// rotation. This runs after old keys are removed, so that removing
+	// the last P-384 key doesn't leave none until the next rotation.
+	if es384 && !slices.ContainsFunc(keys.Keys, isP384Key) {
+		tk, err := tm.createNewP384TokenKey()
+		if err != nil {
+			return err
+		}
+		keys.Keys = append(keys.Keys, tk)
 		changed = true
 	}
 	if !changed && hasKeys {

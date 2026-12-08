@@ -86,6 +86,7 @@ func TestCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tpm.New: %v", err)
 	}
+	defer tpmSim.Close()
 	for _, tc := range []struct {
 		name string
 		tpm  *tpm.TPM
@@ -439,5 +440,34 @@ func TestSSHCASecurityChecks(t *testing.T) {
 	m.ServeCertificate(w2, withClaims(httptest.NewRequest("POST", "https://example.com/cert", bytes.NewReader(caPubBytes))))
 	if got, want := w2.Code, http.StatusBadRequest; got != want {
 		t.Errorf("ServeCertificate(CA own key) = %d, want %d", got, want)
+	}
+}
+
+func TestDefaultKeyType(t *testing.T) {
+	rwc, err := simulator.Get()
+	if err != nil {
+		t.Fatalf("simulator.Get: %v", err)
+	}
+	tpmSim, err := tpm.New(tpm.WithTPM(rwc))
+	if err != nil {
+		t.Fatalf("tpm.New: %v", err)
+	}
+	defer tpmSim.Close()
+
+	// Not all TPMs support P-384, so the default is P-256 with a TPM.
+	for _, tc := range []struct {
+		name string
+		tpm  *tpm.TPM
+		want string
+	}{
+		{"Without TPM", nil, ssh.KeyAlgoECDSA384},
+		{"With TPM", tpmSim, ssh.KeyAlgoECDSA256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ca := newCA(t, tc.tpm)
+			if got := ca.signer.PublicKey().Type(); got != tc.want {
+				t.Errorf("key type = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

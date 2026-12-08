@@ -91,6 +91,7 @@ func TestIssueRevoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tpm.New: %v", err)
 	}
+	defer tpmSim.Close()
 	for _, tc := range []struct {
 		name string
 		tpm  *tpm.TPM

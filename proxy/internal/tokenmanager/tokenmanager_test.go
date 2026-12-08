@@ -311,3 +311,59 @@ func TestTokenManagerAddsP384Key(t *testing.T) {
 		t.Errorf("len(keys) = %d, want 4", got)
 	}
 }
+
+func TestTokenManagerReplacesExpiredP384Key(t *testing.T) {
+	mk, err := crypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("crypto.CreateMasterKey: %v", err)
+	}
+	store := storage.New(t.TempDir(), mk)
+	if _, err := New(store, nil, nil); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// The only P-384 key is old enough to be removed, and the newer keys
+	// don't include one, like with a TPM when ES384 was disabled for a
+	// while.
+	var keys tokenKeys
+	commit, err := store.OpenForUpdate(tokenKeyFile, &keys)
+	if err != nil {
+		t.Fatalf("OpenForUpdate: %v", err)
+	}
+	var p384, others []*tokenKey
+	for _, k := range keys.Keys {
+		pk, err := x509.ParsePKCS8PrivateKey(k.Key)
+		if err != nil {
+			t.Fatalf("ParsePKCS8PrivateKey: %v", err)
+		}
+		k.privKey = pk.(privateKey)
+		if isP384Key(k) {
+			p384 = append(p384, k)
+		} else {
+			others = append(others, k)
+		}
+	}
+	if len(p384) != 1 {
+		t.Fatalf("%d P-384 keys, want 1", len(p384))
+	}
+	oldID := p384[0].ID
+	p384[0].CreationTime = time.Now().UTC().Add(-8 * 24 * time.Hour)
+	keys.Keys = append(p384, others...)
+	if err := commit(true, nil); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	tm, err := New(store, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if slices.ContainsFunc(tm.keys.Keys, func(k *tokenKey) bool { return k.ID == oldID }) {
+		t.Error("old P-384 key wasn't removed")
+	}
+	if !slices.ContainsFunc(tm.keys.Keys, isP384Key) {
+		t.Fatal("no P-384 key")
+	}
+	if _, err := tm.CreateToken(jwt.MapClaims{"sub": "test"}, "ES384"); err != nil {
+		t.Errorf("CreateToken(ES384): %v", err)
+	}
+}

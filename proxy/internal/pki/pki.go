@@ -99,8 +99,8 @@ type Options struct {
 	// created. The CA's other keys are kept to manage the certificates
 	// that they issued.
 	//
-	// When empty, the CA's first key is used, or a new ecdsa-p384 key is
-	// created if the CA doesn't exist yet.
+	// When empty, the CA's first key is used. If the CA doesn't exist yet,
+	// a new ecdsa-p384 key is created, or ecdsa-p256 with a TPM.
 	KeyType string
 	// Endpoint is the URL that serves the PKI web pages.
 	Endpoint string
@@ -406,6 +406,9 @@ func (m *PKIManager) initCA() (retErr error) {
 	if kt == "" {
 		if k, _ := m.db.key(""); k != nil {
 			kt = k.keyType()
+		} else if m.opts.TPM != nil {
+			// Not all TPMs support P-384.
+			kt = "ecdsa-p256"
 		} else {
 			kt = "ecdsa-p384"
 		}
@@ -691,10 +694,29 @@ func (m *PKIManager) rotateDelegateCert(kt string, caCert *x509.Certificate) err
 	return err
 }
 
-// RevocationListPEM returns the current revocation list of the CA's first
-// key, PEM encoded.
+// RevocationListPEM returns the current revocation lists of all the CA keys,
+// PEM encoded, each preceded by the certificate of the CA key that signed it.
 func (m *PKIManager) RevocationListPEM() ([]byte, error) {
-	return m.revocationListPEM("")
+	m.mu.Lock()
+	if m.db == nil {
+		m.mu.Unlock()
+		return nil, errNotFound
+	}
+	kts := make([]string, 0, len(m.db.Keys))
+	for _, k := range m.db.Keys {
+		kts = append(kts, k.keyType())
+	}
+	m.mu.Unlock()
+
+	var out []byte
+	for _, kt := range kts {
+		b, err := m.revocationListPEM(kt)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b...)
+	}
+	return out, nil
 }
 
 func (m *PKIManager) revocationListPEM(kt string) ([]byte, error) {
