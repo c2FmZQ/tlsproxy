@@ -257,7 +257,7 @@ func (c *OCSPCache) fetchOneOCSP(ctx context.Context, cert, issuer *x509.Certifi
 		c.logger.Errorf("ERR OCSP response for %s from %s: status %d", cert.Subject, server, httpResp.StatusCode)
 		return nil, errOCSPProtocol
 	}
-	body, err := io.ReadAll(&io.LimitedReader{R: httpResp.Body, N: 4096})
+	body, err := io.ReadAll(&io.LimitedReader{R: httpResp.Body, N: 32768})
 	if err != nil {
 		c.logger.Errorf("ERR body: %v", err)
 		return nil, errOCSPProtocol

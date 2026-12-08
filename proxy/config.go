@@ -687,9 +687,9 @@ type TrustedIssuer struct {
 type ConfigPKI struct {
 	// Name is the name of the CA.
 	Name string `yaml:"name"`
-	// KeyType is type of cryptographic key to use with this CA. Valid
+	// KeyType is the type of cryptographic key to use with this CA. Valid
 	// values are: ecdsa-p224, ecdsa-p256, ecdsa-p384, ecdsa-p521, ed25519,
-	// rsa-2048, rsa-3072, and rsa-4096.
+	// mldsa-44, mldsa-65, mldsa-87, rsa-2048, rsa-3072, and rsa-4096.
 	//
 	// New certificates are signed with a CA key of this type. When the
 	// value changes, a new CA key and certificate are created, and the
@@ -736,10 +736,11 @@ type PKIServerCertificates struct {
 type ConfigSSHCertificateAuthority struct {
 	// Name is the name of the CA.
 	Name string `yaml:"name"`
-	// KeyType is type of cryptographic key to use with this CA. Valid
+	// KeyType is the type of cryptographic key to use with this CA. Valid
 	// values are: ecdsa-p256, ecdsa-p384, ecdsa-p521, ed25519,
-	// rsa-2048, rsa-3072, and rsa-4096. It is only used when the CA's key
-	// is created. The default is ecdsa-p384, or ecdsa-p256 with hwBacked.
+	// mldsa44-ed25519 (or ssh-mldsa44-ed25519), rsa-2048, rsa-3072, and
+	// rsa-4096. It is only used when the CA's key is created. The default
+	// is ecdsa-p384, or ecdsa-p256 with hwBacked.
 	KeyType string `yaml:"keyType,omitempty"`
 	// PublicKeyEndpoint is the URL where the CA's public key is published.
 	PublicKeyEndpoint string `yaml:"publicKeyEndpoint"`

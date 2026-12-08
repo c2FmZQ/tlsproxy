@@ -26,6 +26,7 @@ package sshca
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"io"
@@ -469,5 +470,152 @@ func TestDefaultKeyType(t *testing.T) {
 				t.Errorf("key type = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMLDSAAndCompositeKeys(t *testing.T) {
+	m44, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(44): %v", err)
+	}
+	m65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(65): %v", err)
+	}
+	m87, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey(87): %v", err)
+	}
+	comp, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
+	if err != nil {
+		t.Fatalf("ssh.GenerateCompositeKey: %v", err)
+	}
+
+	var clientKeys []ssh.PublicKey
+	for _, k := range []any{m44.PublicKey(), m65.PublicKey(), m87.PublicKey(), comp.Public()} {
+		pub, err := ssh.NewPublicKey(k)
+		if err != nil {
+			t.Fatalf("ssh.NewPublicKey(%T): %v", k, err)
+		}
+		clientKeys = append(clientKeys, pub)
+	}
+
+	for _, tc := range []struct {
+		caKeyType string
+		wantAlgo  string
+	}{
+		{"mldsa44-ed25519", ssh.KeyAlgoMLDSA44Ed25519},
+		{ssh.KeyAlgoMLDSA44Ed25519, ssh.KeyAlgoMLDSA44Ed25519},
+	} {
+		t.Run("CA_"+tc.caKeyType, func(t *testing.T) {
+			dir := t.TempDir()
+			mk, err := crypto.CreateAESMasterKeyForTest()
+			if err != nil {
+				t.Fatalf("CreateAESMasterKeyForTest: %v", err)
+			}
+			store := storage.New(dir, mk)
+			opts := Options{
+				Name:                "sshca-mldsa",
+				KeyType:             tc.caKeyType,
+				PublicKeyEndpoint:   "https://ssh.example.com/ca",
+				CertificateEndpoint: "https://ssh.example.com/cert",
+				Store:               store,
+			}
+			ca, err := New(opts)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if got := ca.signer.PublicKey().Type(); got != tc.wantAlgo {
+				t.Fatalf("CA key type = %q, want %q", got, tc.wantAlgo)
+			}
+			// Reloading from storage must preserve the same CA key.
+			ca2, err := New(opts)
+			if err != nil {
+				t.Fatalf("reload New: %v", err)
+			}
+			if !bytes.Equal(ca.signer.PublicKey().Marshal(), ca2.signer.PublicKey().Marshal()) {
+				t.Fatal("reloaded CA public key differs")
+			}
+
+			checker := &ssh.CertChecker{
+				IsUserAuthority: func(auth ssh.PublicKey) bool {
+					return bytes.Equal(auth.Marshal(), ca2.signer.PublicKey().Marshal())
+				},
+			}
+			for _, clientPub := range clientKeys {
+				req := httptest.NewRequest(http.MethodPost, "https://ssh.example.com/cert", bytes.NewReader(ssh.MarshalAuthorizedKey(clientPub)))
+				req.Header.Set("content-type", "text/plain")
+				req = req.WithContext(fromctx.WithClaims(req.Context(), jwt.MapClaims{
+					"email": "alice@example.com",
+				}))
+				w := httptest.NewRecorder()
+				ca2.ServeCertificate(w, req)
+				if w.Code != http.StatusOK {
+					t.Fatalf("ServeCertificate(%s) = %d: %s", clientPub.Type(), w.Code, w.Body.String())
+				}
+				parsed, _, _, _, err := ssh.ParseAuthorizedKey(w.Body.Bytes())
+				if err != nil {
+					t.Fatalf("ParseAuthorizedKey(%s): %v", clientPub.Type(), err)
+				}
+				cert, ok := parsed.(*ssh.Certificate)
+				if !ok {
+					t.Fatalf("expected *ssh.Certificate, got %T", parsed)
+				}
+				if err := checker.CheckCert("alice@example.com", cert); err != nil {
+					t.Errorf("CheckCert(%s signed by %s): %v", clientPub.Type(), tc.caKeyType, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMLDSAKeyTypesTPM(t *testing.T) {
+	rwc, err := simulator.Get()
+	if err != nil {
+		t.Fatalf("simulator.Get: %v", err)
+	}
+	tpmSim, err := tpm.New(tpm.WithTPM(rwc))
+	if err != nil {
+		t.Fatalf("tpm.New: %v", err)
+	}
+	defer tpmSim.Close()
+
+	// ML-DSA keys can't be created with a TPM.
+	for _, kt := range []string{"mldsa-44", "mldsa-65", "mldsa-87", "mldsa44-ed25519", ssh.KeyAlgoMLDSA44Ed25519} {
+		mk, err := crypto.CreateAESMasterKeyForTest()
+		if err != nil {
+			t.Fatalf("crypto.CreateMasterKey: %v", err)
+		}
+		_, err = New(Options{
+			Name:                "sshca-test",
+			KeyType:             kt,
+			PublicKeyEndpoint:   "https://ssh.example.com/ca",
+			CertificateEndpoint: "https://ssh.example.com/cert",
+			Store:               storage.New(t.TempDir(), mk),
+			TPM:                 tpmSim,
+		})
+		if err == nil || !strings.Contains(err.Error(), "unexpected key type") {
+			t.Errorf("New(%q) with TPM: err = %v, want unexpected key type", kt, err)
+		}
+	}
+}
+
+func TestPureMLDSACAKeyTypes(t *testing.T) {
+	// The pure ML-DSA algorithms can't be used for the CA's key.
+	for _, kt := range []string{"mldsa-44", "mldsa-65", "MLDSA-87"} {
+		mk, err := crypto.CreateAESMasterKeyForTest()
+		if err != nil {
+			t.Fatalf("crypto.CreateMasterKey: %v", err)
+		}
+		_, err = New(Options{
+			Name:                "sshca-test",
+			KeyType:             kt,
+			PublicKeyEndpoint:   "https://ssh.example.com/ca",
+			CertificateEndpoint: "https://ssh.example.com/cert",
+			Store:               storage.New(t.TempDir(), mk),
+		})
+		if err == nil || !strings.Contains(err.Error(), "unexpected key type") {
+			t.Errorf("New(%q): err = %v, want unexpected key type", kt, err)
+		}
 	}
 }

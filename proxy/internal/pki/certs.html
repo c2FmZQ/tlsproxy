@@ -93,16 +93,21 @@ key is never sent to the server.
 <option value="gpg">PEM + OpenPGP</option>
 <option value="p12">PKCS#12</option>
 </select></div>
-<div><b tkey="pki-key-type">Key Type:</b></div><div><select name="keytype">
+<div><b tkey="pki-key-type">Key Type:</b></div><div><select name="keytype" onchange="selectKeyType(this)">
 <option value="ecdsa-p224">ECDSA P-224</option>
 <option value="ecdsa-p256">ECDSA P-256</option>
 <option value="ecdsa-p384" selected>ECDSA P-384</option>
 <option value="ecdsa-p521">ECDSA P-521</option>
 <option value="ed25519">Ed25519</option>
+<option value="mldsa-44">ML-DSA-44</option>
+<option value="mldsa-65">ML-DSA-65</option>
+<option value="mldsa-87">ML-DSA-87</option>
 <option value="rsa-2048">RSA 2048</option>
 <option value="rsa-3072">RSA 3072</option>
 <option value="rsa-4096">RSA 4096</option>
-</select></div>
+</select>
+<div class="mldsawarning" tkey="pki-mldsa-warning">Most web browsers and operating systems don't support ML-DSA keys yet.</div>
+</div>
 <div><b tkey="pki-label">Label:</b></div><div><input type="text" tkey="pki-label-desc" name="label" size="20" placeholder="optional common name suffix" /></div>
 <div><b tkey="pki-usage">Usage:</b></div><div><select name="usage" onchange="selectUsage(this)">
 <option tkey="pki-client" value="client">Client</option>

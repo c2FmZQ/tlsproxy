@@ -28,6 +28,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -370,3 +371,66 @@ type captureLogger struct {
 
 func (l captureLogger) Errorf(f string, args ...any) { l.fn(f, args...) }
 func (l captureLogger) Fatalf(f string, args ...any) { l.fn(f, args...) }
+
+func TestVerifyChainsMLDSALargeOCSPResponse(t *testing.T) {
+	now := time.Now()
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatalf("mldsa.GenerateKey: %v", err)
+	}
+	caSN, _ := rand.Int(rand.Reader, big.NewInt(1<<62))
+	caTmpl := &x509.Certificate{
+		SerialNumber:          caSN,
+		Subject:               pkix.Name{CommonName: "ML-DSA-87 CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.PublicKey(), caKey)
+	if err != nil {
+		t.Fatalf("CreateCertificate(CA): %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("ParseCertificate(CA): %v", err)
+	}
+	ca := &testCert{cert: caCert, key: caKey}
+
+	// Delegate responder uses ECDSA signed by the ML-DSA-87 CA so the OCSP
+	// response embeds the ML-DSA-87 signature (>4 KB).
+	delegate := newTestCert(t, &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "OCSP Delegate"},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageOCSPSigning},
+	}, ca)
+
+	var serverResponse []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		w.Header().Set("content-type", "application/ocsp-response")
+		w.Write(serverResponse)
+	}))
+	defer server.Close()
+
+	leaf := newTestCert(t, &x509.Certificate{
+		Subject:     pkix.Name{CommonName: "mldsa-leaf"},
+		OCSPServer:  []string{server.URL},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca)
+
+	serverResponse = newOCSPResponse(t, leaf, ca, delegate, ocsp.Good, now, now.Add(time.Hour))
+	if len(serverResponse) <= 4096 {
+		t.Fatalf("expected ML-DSA-87 OCSP response > 4096 bytes, got %d", len(serverResponse))
+	}
+
+	mk, err := storagecrypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("CreateAESMasterKeyForTest: %v", err)
+	}
+	c := New(storage.New(t.TempDir(), mk), testLogger{t})
+	chains := [][]*x509.Certificate{{leaf.cert, ca.cert}}
+	if err := c.VerifyChains(context.Background(), chains, nil); err != nil {
+		t.Errorf("VerifyChains(ML-DSA-87 CA OCSP) = %v, want nil", err)
+	}
+}

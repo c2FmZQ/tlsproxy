@@ -32,6 +32,7 @@ import (
 	"crypto/x509"
 	_ "embed"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"html/template"
@@ -76,10 +77,11 @@ func (defaultLogger) Errorf(format string, args ...any) {
 type Options struct {
 	// Name is the name of the CA.
 	Name string `yaml:"name"`
-	// KeyType is type of cryptographic key to use with this CA. Valid
+	// KeyType is the type of cryptographic key to use with this CA. Valid
 	// values are: ecdsa-p256, ecdsa-p384, ecdsa-p521, ed25519,
-	// rsa-2048, rsa-3072, and rsa-4096. It is only used when the CA's key
-	// is created. The default is ecdsa-p384, or ecdsa-p256 with a TPM.
+	// mldsa44-ed25519 (or ssh-mldsa44-ed25519), rsa-2048, rsa-3072, and
+	// rsa-4096. It is only used when the CA's key is created. The default
+	// is ecdsa-p384, or ecdsa-p256 with a TPM.
 	KeyType string `yaml:"keyType,omitempty"`
 	// PublicKeyEndpoint is the URL where the CA's public key is published.
 	PublicKeyEndpoint string `yaml:"publicKeyEndpoint"`
@@ -258,6 +260,22 @@ func (ca *SSHCA) generateKey(keyType string) (any, []byte, error) {
 			return nil, nil, fmt.Errorf("unexpected key type: %q", keyType)
 		}
 	}
+	switch kt := strings.ToLower(keyType); {
+	case kt == "mldsa44-ed25519" || kt == ssh.KeyAlgoMLDSA44Ed25519:
+		key, err := ssh.GenerateCompositeKey(ssh.KeyAlgoMLDSA44Ed25519)
+		if err != nil {
+			return nil, nil, err
+		}
+		block, err := ssh.MarshalPrivateKey(key, "")
+		if err != nil {
+			return nil, nil, fmt.Errorf("ssh.MarshalPrivateKey: %v", err)
+		}
+		return key, pem.EncodeToMemory(block), nil
+	case strings.HasPrefix(kt, "mldsa-"):
+		// Pure ML-DSA keys aren't supported for the CA. Use the composite
+		// mldsa44-ed25519 instead.
+		return nil, nil, fmt.Errorf("unexpected key type: %q", keyType)
+	}
 	key, err := keys.GenerateKey(keyType)
 	if err != nil {
 		return nil, nil, err
@@ -272,6 +290,9 @@ func (ca *SSHCA) generateKey(keyType string) (any, []byte, error) {
 func (ca *SSHCA) parseKeyBytes(b []byte) (any, error) {
 	if ca.opts.TPM != nil {
 		return ca.opts.TPM.UnmarshalKey(b)
+	}
+	if bytes.HasPrefix(b, []byte("-----BEGIN ")) {
+		return ssh.ParseRawPrivateKey(b)
 	}
 	return x509.ParsePKCS8PrivateKey(b)
 }
@@ -442,6 +463,10 @@ func (ca *SSHCA) ServeCertificate(w http.ResponseWriter, req *http.Request) {
 	case ssh.KeyAlgoECDSA521:
 	case ssh.KeyAlgoED25519:
 	case ssh.KeyAlgoSKED25519:
+	case ssh.KeyAlgoMLDSA44:
+	case ssh.KeyAlgoMLDSA65:
+	case ssh.KeyAlgoMLDSA87:
+	case ssh.KeyAlgoMLDSA44Ed25519:
 	default:
 		ca.opts.Logger.Errorf("ERR unexpected ssh key type: %v", kt)
 		http.Error(w, "unexpected key type", http.StatusBadRequest)
