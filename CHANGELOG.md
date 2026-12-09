@@ -10,6 +10,7 @@
 * The SSH CA's certificate endpoint rejects the whole request when any line, other than blank lines and `#` comments,
   isn't a valid key. Before, lines that weren't valid keys were skipped.
 * The SSH CA's certificate endpoint rejects `application/x-www-form-urlencoded` request bodies that can't be parsed.
+* `examples/ssh/get-ssh-cert.sh` has been removed and replaced by the standalone `ssh-cert` CLI tool.
 
 ### :star2: New features
 
@@ -25,7 +26,10 @@
 * The SSH certificate web page accepts several `.pub` files at once, and offers a separate download for each
   certificate. It ignores an existing certificate file, e.g. `id_ed25519-cert.pub`, when its key file is also picked,
   and shows the file name in errors.
-* `examples/ssh/get-ssh-cert.sh` accepts several public key files and gets all their certificates in one request.
+* New `ssh-cert` CLI tool (replacing `examples/ssh/get-ssh-cert.sh` and included in release binaries) to obtain and
+  refresh SSH user certificates via OAuth 2.0 Device Authorization. Configure it once with `ssh-cert config` (using
+  `/.well-known/openid-configuration` discovery), with support for multiple keys, custom TTL, mTLS, and ECH, then run
+  `ssh-cert` with no arguments to refresh missing or expiring certificates.
 
 ### :wrench: Misc
 

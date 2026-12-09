@@ -39,5 +39,17 @@ for os in android darwin linux; do
     fi
   done
 done
+# ssh-cert
+for os in android darwin linux; do
+  for arch in amd64 arm64 arm; do
+    basename="bin/ssh-cert-${os}-${arch}"
+    echo "Building ${basename}"
+    GOOS="${os}" GOARCH="${arch}" go build -a -trimpath "${flag}" -tags "${tags}" -o "${basename}" ./ssh-cert
+    if [[ $? == 0 ]]; then
+      sha256sum "${basename}" | cut -d " " -f1 > "${basename}.sha256"
+      sign "${basename}"
+    fi
+  done
+done
 
 ls -l bin/
