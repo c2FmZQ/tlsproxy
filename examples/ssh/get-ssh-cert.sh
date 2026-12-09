@@ -27,15 +27,14 @@
 #         clients:
 #         - id: myclientid123
 
-if [[ $# != 3 ]]; then
-  echo "usage: $(basename $0) <clientID> <base URL> <ssh-key.pub>"
+if [[ $# -lt 3 ]]; then
+  echo "usage: $(basename $0) <clientID> <base URL> <ssh-key.pub> [<ssh-key.pub>...]"
   exit 1
 fi
 
 CLIENTID="$1"
 BASEURL="$(echo $2 | sed -re 's:/+$::')" # remove trailing /
-PUBKEY="$3"
-CERTFILE="${PUBKEY/.pub/}-cert.pub"
+shift 2
 
 is_current() {
   if [[ ! -e "$1" ]]; then
@@ -51,28 +50,46 @@ is_current() {
   (( now + 60 <= exp ))
 }
 
-if is_current "${CERTFILE}"; then
-  echo "Certificate ${CERTFILE} is current"
+WORKDIR="$(mktemp -d)"
+trap 'rm -rf "${WORKDIR}"' EXIT
+KEYSFILE="${WORKDIR}/keys"
+CERTSFILE="${WORKDIR}/certs"
+: > "${KEYSFILE}"
+
+# The certificates are returned one per line, in the same order as the keys.
+CERTFILES=()
+for PUBKEY in "$@"; do
+  # Use absolute paths because the current directory changes below.
+  PUBKEY="$(realpath -- "${PUBKEY}")"
+  CERTFILE="${PUBKEY%.pub}-cert.pub"
+  if is_current "${CERTFILE}"; then
+    echo "Certificate ${CERTFILE} is current"
+    continue
+  fi
+  KEY="$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "${PUBKEY}")" || true
+  if [[ -z "${KEY}" || "$(wc -l <<< "${KEY}")" != 1 ]]; then
+    echo "${PUBKEY} should contain exactly one public key"
+    exit 1
+  fi
+  echo "${KEY}" >> "${KEYSFILE}"
+  CERTFILES+=("${CERTFILE}")
+done
+
+if [[ ${#CERTFILES[@]} == 0 ]]; then
   exit 0
 fi
 
-TMPFILE="$(mktemp)"
-trap 'rm -f "${TMPFILE}"' EXIT
-
-export BASEURL PUBKEY CERTFILE TMPFILE
+export BASEURL KEYSFILE CERTSFILE
 
 CURLCMD="$(cat <<"eof"
-  if curl -s --fail-with-body                   \
-      --data-binary "@${PUBKEY}"                \
-      -o "${TMPFILE}"                           \
+  if ! curl -s --fail-with-body                 \
+      --data-binary "@${KEYSFILE}"              \
+      -o "${CERTSFILE}"                         \
       -H "Content-Type: text/plain"             \
       -H "Authorization: Bearer ${TOKEN}"       \
       "${BASEURL}/cert"; then
-    mv -f "${TMPFILE}" "${CERTFILE}"
-  else
     echo "Error fetching ${BASEURL}/cert"
-    cat "${TMPFILE}"
-    rm "${TMPFILE}"
+    cat "${CERTSFILE}"
     exit 1
   fi
 eof
@@ -87,4 +104,12 @@ go run github.com/c2FmZQ/tlsproxy/examples/deviceauth \
   --token-endpoint="${BASEURL}/token"                 \
   --run="${CURLCMD}"
 
-echo "SSH Certificate saved in ${CERTFILE}"
+mapfile -t CERTS < "${CERTSFILE}"
+if [[ ${#CERTS[@]} != ${#CERTFILES[@]} ]]; then
+  echo "Expected ${#CERTFILES[@]} certificates, got ${#CERTS[@]}"
+  exit 1
+fi
+for i in "${!CERTFILES[@]}"; do
+  echo "${CERTS[$i]}" > "${CERTFILES[$i]}"
+  echo "SSH Certificate saved in ${CERTFILES[$i]}"
+done

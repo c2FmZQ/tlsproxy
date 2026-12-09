@@ -57,6 +57,13 @@ import (
 const (
 	defaultCertsLifetime    = 10 * time.Minute
 	defaultMaxCertsLifetime = 7 * 24 * time.Hour
+	maxKeysPerRequest       = 10
+	// maxKeySize is the maximum size of one encoded key or certificate.
+	maxKeySize = 16384
+	// maxRequestBodySize is the maximum size of a POST request body. It
+	// leaves room for maxKeysPerRequest keys of maxKeySize, with newlines
+	// and form encoding.
+	maxRequestBodySize = 200 << 10
 )
 
 //go:embed cert.html
@@ -86,7 +93,8 @@ type Options struct {
 	// PublicKeyEndpoint is the URL where the CA's public key is published.
 	PublicKeyEndpoint string `yaml:"publicKeyEndpoint"`
 	// CertificateEndpoint is the URL where certificates are issued. It
-	// receives a public key in a POST request and returns a certificate.
+	// receives up to 10 public keys, one per line, in a POST request and
+	// returns one certificate per key, one per line, in the same order.
 	CertificateEndpoint string `yaml:"certificateEndpoint"`
 	// MaximumCertificateLifetime specified the maximum certificate
 	// lifetime. The default value is 1 week.
@@ -401,23 +409,58 @@ func (ca *SSHCA) ServeCertificate(w http.ResponseWriter, req *http.Request) {
 		maxTTL = ca.opts.MaximumCertificateLifetime
 	}
 	ttl := min(defaultCertsLifetime, maxTTL)
-	var key []byte
+	var keys [][]byte
+	// appendKeyLines appends the non-empty, non-comment lines of b to keys.
+	// It returns false when there are more than maxKeysPerRequest keys.
+	appendKeyLines := func(b []byte) bool {
+		for line := range bytes.Lines(b) {
+			if line = bytes.TrimSpace(line); len(line) > 0 && line[0] != '#' {
+				keys = append(keys, line)
+				if len(keys) > maxKeysPerRequest {
+					return false
+				}
+			}
+		}
+		return true
+	}
 
-	switch ct := req.Header.Get("content-type"); ct {
-	case "text/plain":
-		defer req.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(req.Body, 16384))
-		if err != nil {
-			ca.opts.Logger.Errorf("ERR body: %v", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
+	ct := req.Header.Get("content-type")
+	if ct != "text/plain" && ct != "application/x-www-form-urlencoded" {
+		ca.opts.Logger.Errorf("ERR content-type: %q", ct)
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	defer req.Body.Close()
+	body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, maxRequestBodySize))
+	if err != nil {
+		ca.opts.Logger.Errorf("ERR body: %v", err)
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		key = body
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+
+	switch ct {
+	case "text/plain":
+		appendKeyLines(body)
 
 	case "application/x-www-form-urlencoded":
-		req.ParseForm()
-		key = []byte(req.PostForm.Get("key"))
-		if t := req.PostForm.Get("ttl"); t != "" {
+		// Only the request body is used. The URL's query string is
+		// ignored.
+		form, err := url.ParseQuery(string(body))
+		if err != nil {
+			ca.opts.Logger.Errorf("ERR form: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		for _, k := range form["key"] {
+			if !appendKeyLines([]byte(k)) {
+				break
+			}
+		}
+		if t := form.Get("ttl"); t != "" {
 			tt, err := strconv.ParseInt(t, 10, 64)
 			if err != nil || tt <= 0 {
 				ca.opts.Logger.Errorf("ERR ttl: %q %v", t, err)
@@ -427,91 +470,124 @@ func (ca *SSHCA) ServeCertificate(w http.ResponseWriter, req *http.Request) {
 			// Cap before multiplying to avoid overflow.
 			ttl = time.Second * time.Duration(min(tt, int64(maxTTL/time.Second)))
 		}
-
-	default:
-		ca.opts.Logger.Errorf("ERR content-type: %q", ct)
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return
 	}
 
-	pub, _, _, _, err := ssh.ParseAuthorizedKey(key)
-	if err != nil {
-		ca.opts.Logger.Errorf("ERR key: %v", err)
+	if len(keys) == 0 {
+		ca.opts.Logger.Errorf("ERR key: missing key")
 		http.Error(w, "invalid key", http.StatusBadRequest)
 		return
 	}
-	if c, ok := pub.(*ssh.Certificate); ok {
-		pub = c.Key
-	}
-	if bytes.Equal(pub.Marshal(), signer.PublicKey().Marshal()) {
-		ca.opts.Logger.Errorf("ERR cannot sign CA public key")
-		http.Error(w, "invalid key", http.StatusBadRequest)
+	if len(keys) > maxKeysPerRequest {
+		ca.opts.Logger.Errorf("ERR too many keys: %d", len(keys))
+		http.Error(w, "too many keys", http.StatusBadRequest)
 		return
 	}
-	switch kt := pub.Type(); kt {
-	case ssh.KeyAlgoRSA:
-		if cryptoPub, ok := pub.(ssh.CryptoPublicKey); ok {
-			if rsaPub, ok := cryptoPub.CryptoPublicKey().(*rsa.PublicKey); ok && rsaPub.N.BitLen() < 2048 {
-				ca.opts.Logger.Errorf("ERR rsa key too small: %d", rsaPub.N.BitLen())
-				http.Error(w, "rsa key too small", http.StatusBadRequest)
-				return
+
+	caPub := signer.PublicKey().Marshal()
+	seen := make(map[string]bool, len(keys))
+	pubKeys := make([]ssh.PublicKey, 0, len(keys))
+	for i, key := range keys {
+		// keyError reports a problem with this key. The key number is
+		// 1-based and only included when there is more than one key.
+		keyError := func(logMsg, msg string) {
+			if len(keys) > 1 {
+				logMsg = fmt.Sprintf("key #%d: %s", i+1, logMsg)
+				msg = fmt.Sprintf("key #%d: %s", i+1, msg)
 			}
+			ca.opts.Logger.Errorf("ERR %s", logMsg)
+			http.Error(w, msg, http.StatusBadRequest)
 		}
-	case ssh.KeyAlgoECDSA256:
-	case ssh.KeyAlgoSKECDSA256:
-	case ssh.KeyAlgoECDSA384:
-	case ssh.KeyAlgoECDSA521:
-	case ssh.KeyAlgoED25519:
-	case ssh.KeyAlgoSKED25519:
-	case ssh.KeyAlgoMLDSA44:
-	case ssh.KeyAlgoMLDSA65:
-	case ssh.KeyAlgoMLDSA87:
-	case ssh.KeyAlgoMLDSA44Ed25519:
-	default:
-		ca.opts.Logger.Errorf("ERR unexpected ssh key type: %v", kt)
-		http.Error(w, "unexpected key type", http.StatusBadRequest)
-		return
+		if len(key) > maxKeySize {
+			keyError(fmt.Sprintf("key too large: %d", len(key)), "key too large")
+			return
+		}
+		pub, _, _, _, err := ssh.ParseAuthorizedKey(key)
+		if err != nil {
+			keyError(fmt.Sprintf("key: %v", err), "invalid key")
+			return
+		}
+		if c, ok := pub.(*ssh.Certificate); ok {
+			pub = c.Key
+		}
+		pubBytes := pub.Marshal()
+		if bytes.Equal(pubBytes, caPub) {
+			keyError("cannot sign CA public key", "invalid key")
+			return
+		}
+		if seen[string(pubBytes)] {
+			keyError("duplicate key", "duplicate key")
+			return
+		}
+		seen[string(pubBytes)] = true
+		switch kt := pub.Type(); kt {
+		case ssh.KeyAlgoRSA:
+			if cryptoPub, ok := pub.(ssh.CryptoPublicKey); ok {
+				if rsaPub, ok := cryptoPub.CryptoPublicKey().(*rsa.PublicKey); ok && rsaPub.N.BitLen() < 2048 {
+					keyError(fmt.Sprintf("rsa key too small: %d", rsaPub.N.BitLen()), "rsa key too small")
+					return
+				}
+			}
+		case ssh.KeyAlgoECDSA256:
+		case ssh.KeyAlgoSKECDSA256:
+		case ssh.KeyAlgoECDSA384:
+		case ssh.KeyAlgoECDSA521:
+		case ssh.KeyAlgoED25519:
+		case ssh.KeyAlgoSKED25519:
+		case ssh.KeyAlgoMLDSA44:
+		case ssh.KeyAlgoMLDSA65:
+		case ssh.KeyAlgoMLDSA87:
+		case ssh.KeyAlgoMLDSA44Ed25519:
+		default:
+			keyError(fmt.Sprintf("unexpected ssh key type: %v", kt), "unexpected key type")
+			return
+		}
+		pubKeys = append(pubKeys, pub)
 	}
-	rnd := make([]byte, 8)
-	if _, err := io.ReadFull(rand.Reader, rnd); err != nil {
-		ca.opts.Logger.Errorf("ERR rand: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
+
+	out := new(bytes.Buffer)
 	now := time.Now().UTC()
-	cert := &ssh.Certificate{
-		Key:             pub,
-		Serial:          binary.BigEndian.Uint64(rnd),
-		CertType:        ssh.UserCert,
-		KeyId:           email,
-		ValidPrincipals: principals,
-		ValidAfter:      uint64(now.Add(-5 * time.Minute).Unix()),
-		ValidBefore:     uint64(now.Add(ttl).Unix()),
-		Permissions: ssh.Permissions{
-			Extensions: map[string]string{
-				"permit-X11-forwarding":   "",
-				"permit-agent-forwarding": "",
-				"permit-port-forwarding":  "",
-				"permit-pty":              "",
-				"permit-user-rc":          "",
+	for _, pub := range pubKeys {
+		rnd := make([]byte, 8)
+		if _, err := io.ReadFull(rand.Reader, rnd); err != nil {
+			ca.opts.Logger.Errorf("ERR rand: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		cert := &ssh.Certificate{
+			Key:             pub,
+			Serial:          binary.BigEndian.Uint64(rnd),
+			CertType:        ssh.UserCert,
+			KeyId:           email,
+			ValidPrincipals: principals,
+			ValidAfter:      uint64(now.Add(-5 * time.Minute).Unix()),
+			ValidBefore:     uint64(now.Add(ttl).Unix()),
+			Permissions: ssh.Permissions{
+				Extensions: map[string]string{
+					"permit-X11-forwarding":   "",
+					"permit-agent-forwarding": "",
+					"permit-port-forwarding":  "",
+					"permit-pty":              "",
+					"permit-user-rc":          "",
+				},
 			},
-		},
-	}
-	ca.mu.Lock()
-	err = cert.SignCert(rand.Reader, signer)
-	ca.mu.Unlock()
-	if err != nil {
-		ca.opts.Logger.Errorf("ERR SignCert: %v", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		}
+		ca.mu.Lock()
+		err := cert.SignCert(rand.Reader, signer)
+		ca.mu.Unlock()
+		if err != nil {
+			ca.opts.Logger.Errorf("ERR SignCert: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		out.Write(ssh.MarshalAuthorizedKey(cert))
 	}
 	if ca.opts.EventRecorder != nil {
-		ca.opts.EventRecorder.Record("ssh certificate issued")
+		for range pubKeys {
+			ca.opts.EventRecorder.Record("ssh certificate issued")
+		}
 	}
-
-	out := ssh.MarshalAuthorizedKey(cert)
 	w.Header().Set("cache-control", "no-store")
 	w.Header().Set("content-type", "text/plain")
-	w.Header().Set("content-length", fmt.Sprintf("%d", len(out)))
-	w.Write(out)
+	w.Header().Set("content-length", fmt.Sprintf("%d", out.Len()))
+	w.Write(out.Bytes())
 }

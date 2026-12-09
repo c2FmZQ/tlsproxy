@@ -1,5 +1,37 @@
 # TLSPROXY Release Notes
 
+## next
+
+### :warning: Breaking changes
+
+* The SSH CA's certificate endpoint issues a certificate for every key in the request, one per line, in the same
+  order. Before, only the first key got a certificate and the rest of the request was ignored. Clients that send
+  several keys, e.g. a file with more than one key, now receive several certificates.
+* The SSH CA's certificate endpoint rejects the whole request when any line, other than blank lines and `#` comments,
+  isn't a valid key. Before, lines that weren't valid keys were skipped.
+* The SSH CA's certificate endpoint rejects `application/x-www-form-urlencoded` request bodies that can't be parsed.
+
+### :star2: New features
+
+* SSH certificate authorities can issue up to 10 certificates in a single `POST` request: one key per line in
+  `text/plain` requests, or in repeated or multiline `key` parameters in `application/x-www-form-urlencoded` requests.
+  The certificates are returned one per line, in the same order as the keys.
+  * Each key must be distinct. A certificate counts as its key, so a key and its own certificate can't be sent
+    together.
+  * Each key or certificate can be up to 16 KiB, and the request body up to 200 KiB, for both content types. A larger
+    body gets a `413` response.
+  * When a request has several keys, errors identify the key by its number, counting only key lines, e.g.
+    `key #2: duplicate key`.
+* The SSH certificate web page accepts several `.pub` files at once, and offers a separate download for each
+  certificate. It ignores an existing certificate file, e.g. `id_ed25519-cert.pub`, when its key file is also picked,
+  and shows the file name in errors.
+* `examples/ssh/get-ssh-cert.sh` accepts several public key files and gets all their certificates in one request.
+
+### :wrench: Misc
+
+* Fix the translation of `textarea` placeholders, e.g. on the SSH certificate page, which were inserted as text
+  content instead.
+
 ## v0.29.0
 
 ### :warning: Breaking changes

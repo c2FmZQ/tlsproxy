@@ -505,7 +505,7 @@ Defines a local SSH Certificate Authority:
 *   `name`: String. Name of the CA.
 *   `keyType`: (Optional) String. Cryptographic key type, used when the CA's key is created (valid values: `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521`, `ed25519`, `mldsa44-ed25519`, `ssh-mldsa44-ed25519`, `rsa-2048`, `rsa-3072`, `rsa-4096`). Defaults to `ecdsa-p384`, or `ecdsa-p256` with `hwBacked`. Existing keys are not changed. `mldsa44-ed25519` (or `ssh-mldsa44-ed25519`) is the composite ML-DSA-44 and Ed25519 algorithm of draft-ietf-sshm-composite-sigs: only use it if all the SSH servers that trust the CA support it, e.g. servers based on `golang.org/x/crypto/ssh`.
 *   `publicKeyEndpoint`: String. URL where CA's public key is published.
-*   `certificateEndpoint`: String. URL where certificates are issued. Certificates for pure ML-DSA user keys (`ssh-mldsa-44`, `ssh-mldsa-65`, `ssh-mldsa-87`) have Go-specific certificate types, e.g. `ssh-mldsa-44-cert-v01@golang.org`, which only SSH implementations based on `golang.org/x/crypto/ssh` support.
+*   `certificateEndpoint`: String. URL where certificates are issued. A `POST` request can contain up to 10 public keys, one per line, as `text/plain` or in `key` parameters of an `application/x-www-form-urlencoded` form, and gets one certificate per key, one per line, in the same order. Certificates for pure ML-DSA user keys (`ssh-mldsa-44`, `ssh-mldsa-65`, `ssh-mldsa-87`) have Go-specific certificate types, e.g. `ssh-mldsa-44-cert-v01@golang.org`, which only SSH implementations based on `golang.org/x/crypto/ssh` support.
 *   `maximumCertificateLifetime`: Duration. Maximum certificate lifetime.
 *   `groupPrincipals`: (Optional) List of strings. Names of groups (defined in `groups`) that are added as principals, with the `group:` prefix, to the certificates of users who are members of these groups. For example, with `groupPrincipals: [ssh-users]`, a member of `ssh-users` gets `group:ssh-users` as an extra principal. Membership includes nested groups and `@domain` members. Group names can't contain whitespace, control characters, `,` or `@`. Certificates are never issued to users whose email address starts with `group:`.
 
@@ -692,9 +692,9 @@ sshCertificateAuthorities:
 
 ### 5.5. Getting SSH Certificates
 
-Once an SSH CA is configured in TLSPROXY, users can obtain SSH certificates through a web interface. Navigate to the `certificateEndpoint` (e.g., `https://ssh.example.com/cert`) in your browser. You will be prompted to enter your SSH public key, and TLSPROXY will issue a signed certificate if you are authorized.
+Once an SSH CA is configured in TLSPROXY, users can obtain SSH certificates through a web interface. Navigate to the `certificateEndpoint` (e.g., `https://ssh.example.com/cert`) in your browser. You will be prompted to enter or open one or more SSH public keys (up to 10), and TLSPROXY will issue a signed certificate for each of them if you are authorized.
 
-Alternatively, the [`examples/ssh/get-ssh-cert.sh`](./examples/ssh/get-ssh-cert.sh) script can be used to obtain a certificate from the command line.
+Alternatively, the [`examples/ssh/get-ssh-cert.sh`](./examples/ssh/get-ssh-cert.sh) script can be used to obtain certificates from the command line. It accepts one or more public key files, and saves each certificate next to its key, e.g. `~/.ssh/id_ed25519-cert.pub` for `~/.ssh/id_ed25519.pub`.
 
 ### 5.6. Setting up PKI (Public Key Infrastructure)
 
