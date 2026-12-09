@@ -745,7 +745,8 @@ type ConfigSSHCertificateAuthority struct {
 	// PublicKeyEndpoint is the URL where the CA's public key is published.
 	PublicKeyEndpoint string `yaml:"publicKeyEndpoint"`
 	// CertificateEndpoint is the URL where certificates are issued. It
-	// receives a public key in a POST request and returns a certificate.
+	// receives up to 10 public keys, one per line, in a POST request and
+	// returns one certificate per key, one per line, in the same order.
 	CertificateEndpoint string `yaml:"certificateEndpoint"`
 	// MaximumCertificateLifetime specified the maximum certificate
 	// lifetime. The default value is 1 week.

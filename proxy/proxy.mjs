@@ -168,7 +168,7 @@ async function applyTranslations(lang) {
   // Find all elements with a `tkey` attribute and replace their content.
   document.querySelectorAll('[tkey]').forEach(e => {
     const value = translate(e.getAttribute('tkey'));
-    if (e.tagName === 'INPUT' && e.hasAttribute('placeholder')) {
+    if ((e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') && e.hasAttribute('placeholder')) {
       e.setAttribute('placeholder', value);
     } else if (e.tagName === 'IMG') {
       e.setAttribute('alt', value);

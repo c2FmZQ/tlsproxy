@@ -29,6 +29,7 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -214,6 +215,151 @@ func TestCertificate(t *testing.T) {
 				if got, want := cert.ValidBefore-cert.ValidAfter, uint64(300+180); got != want {
 					t.Fatalf("cert validity = %d, want %d", got, want)
 				}
+			})
+			t.Run("multiple keys", func(t *testing.T) {
+				pub2, _, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatalf("ed25519.GenerateKey: %v", err)
+				}
+				sshPub2, err := ssh.NewPublicKey(pub2)
+				if err != nil {
+					t.Fatalf("ssh.NewPublicKey: %v", err)
+				}
+				pub3, _, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatalf("ed25519.GenerateKey: %v", err)
+				}
+				sshPub3, err := ssh.NewPublicKey(pub3)
+				if err != nil {
+					t.Fatalf("ssh.NewPublicKey: %v", err)
+				}
+				wantKeys := []ssh.PublicKey{sshPub, sshPub2, sshPub3}
+
+				verifyCerts := func(t *testing.T, certBytes []byte, wantValidity uint64) {
+					t.Helper()
+					checker := &ssh.CertChecker{
+						IsUserAuthority: func(auth ssh.PublicKey) bool {
+							return bytes.Equal(auth.Marshal(), caKey.Marshal())
+						},
+					}
+					var certs []*ssh.Certificate
+					for rest := certBytes; len(rest) > 0; {
+						c, _, _, next, err := ssh.ParseAuthorizedKey(rest)
+						if err != nil {
+							t.Fatalf("ssh.ParseAuthorizedKey(cert %d): %v", len(certs), err)
+						}
+						cert, ok := c.(*ssh.Certificate)
+						if !ok {
+							t.Fatalf("Parsed cert %d is %T", len(certs), c)
+						}
+						certs = append(certs, cert)
+						rest = next
+					}
+					if got, want := len(certs), len(wantKeys); got != want {
+						t.Fatalf("got %d certs, want %d", got, want)
+					}
+					serials := make(map[uint64]bool, len(certs))
+					for i, cert := range certs {
+						if err := checker.CheckCert("alice@example.com", cert); err != nil {
+							t.Errorf("cert[%d]: CheckCert: %v", i, err)
+						}
+						if got, want := cert.SignatureKey.Marshal(), caKey.Marshal(); !bytes.Equal(got, want) {
+							t.Errorf("cert[%d].SignatureKey doesn't match caKey", i)
+						}
+						if got, want := cert.Key.Marshal(), wantKeys[i].Marshal(); !bytes.Equal(got, want) {
+							t.Errorf("cert[%d].Key doesn't match wantKeys[%d]", i, i)
+						}
+						if got, want := cert.KeyId, "alice@example.com"; got != want {
+							t.Errorf("cert[%d].KeyId = %q, want %q", i, got, want)
+						}
+						if got, want := cert.ValidPrincipals, []string{"alice@example.com"}; !slices.Equal(got, want) {
+							t.Errorf("cert[%d].ValidPrincipals = %v, want %v", i, got, want)
+						}
+						if got := cert.ValidBefore - cert.ValidAfter; got != wantValidity {
+							t.Errorf("cert[%d] validity = %d, want %d", i, got, wantValidity)
+						}
+						if cert.ValidAfter != certs[0].ValidAfter || cert.ValidBefore != certs[0].ValidBefore {
+							t.Errorf("cert[%d] validity window [%d, %d] != cert[0] [%d, %d]", i, cert.ValidAfter, cert.ValidBefore, certs[0].ValidAfter, certs[0].ValidBefore)
+						}
+						if serials[cert.Serial] {
+							t.Errorf("cert[%d] has duplicate serial %d", i, cert.Serial)
+						}
+						serials[cert.Serial] = true
+					}
+				}
+
+				t.Run("text/plain", func(t *testing.T) {
+					var body bytes.Buffer
+					body.WriteString("# comment line\n\n")
+					body.Write(ssh.MarshalAuthorizedKey(wantKeys[0]))
+					body.WriteString("\r\n")
+					body.Write(ssh.MarshalAuthorizedKey(wantKeys[1]))
+					body.WriteString("# another comment\n")
+					body.Write(ssh.MarshalAuthorizedKey(wantKeys[2]))
+
+					req, err := http.NewRequest(http.MethodPost, server.URL+"/cert", &body)
+					if err != nil {
+						t.Fatalf("http.NewRequest: %v", err)
+					}
+					req.Header.Set("content-type", "text/plain")
+					resp, err := http.DefaultClient.Do(req)
+					if err != nil {
+						t.Fatalf("Post(/cert): %v", err)
+					}
+					defer resp.Body.Close()
+					if got, want := resp.StatusCode, http.StatusOK; got != want {
+						t.Fatalf("status = %d, want %d", got, want)
+					}
+					certBytes, err := io.ReadAll(resp.Body)
+					if err != nil {
+						t.Fatalf("cert body: %v", err)
+					}
+					verifyCerts(t, certBytes, 300+600)
+				})
+
+				t.Run("application/x-www-form-urlencoded", func(t *testing.T) {
+					values := url.Values{}
+					for _, k := range wantKeys {
+						values.Add("key", string(ssh.MarshalAuthorizedKey(k)))
+					}
+					values.Set("ttl", "180")
+					resp, err := http.PostForm(server.URL+"/cert", values)
+					if err != nil {
+						t.Fatalf("Post(/cert): %v", err)
+					}
+					defer resp.Body.Close()
+					if got, want := resp.StatusCode, http.StatusOK; got != want {
+						t.Fatalf("status = %d, want %d", got, want)
+					}
+					certBytes, err := io.ReadAll(resp.Body)
+					if err != nil {
+						t.Fatalf("cert body: %v", err)
+					}
+					verifyCerts(t, certBytes, 300+180)
+				})
+
+				t.Run("application/x-www-form-urlencoded multiline", func(t *testing.T) {
+					var combined strings.Builder
+					for _, k := range wantKeys {
+						combined.Write(ssh.MarshalAuthorizedKey(k))
+					}
+					values := url.Values{}
+					values.Set("key", combined.String())
+					values.Set("ttl", "180")
+					resp, err := http.PostForm(server.URL+"/cert", values)
+					if err != nil {
+						t.Fatalf("Post(/cert): %v", err)
+					}
+					defer resp.Body.Close()
+					if got, want := resp.StatusCode, http.StatusOK; got != want {
+						t.Fatalf("status = %d, want %d", got, want)
+					}
+					certBytes, err := io.ReadAll(resp.Body)
+					if err != nil {
+						t.Fatalf("cert body: %v", err)
+					}
+					verifyCerts(t, certBytes, 300+180)
+				})
 			})
 			t.Run("invalid ttl", func(t *testing.T) {
 				for _, ttl := range []string{"0", "-1", "-2000000000", "foo"} {
@@ -442,6 +588,420 @@ func TestSSHCASecurityChecks(t *testing.T) {
 	if got, want := w2.Code, http.StatusBadRequest; got != want {
 		t.Errorf("ServeCertificate(CA own key) = %d, want %d", got, want)
 	}
+}
+
+type testEventRecorder struct {
+	events []string
+}
+
+func (r *testEventRecorder) Record(e string) {
+	r.events = append(r.events, e)
+}
+
+func TestCertificateMultipleKeysValidation(t *testing.T) {
+	dir := t.TempDir()
+	mk, err := crypto.CreateAESMasterKeyForTest()
+	if err != nil {
+		t.Fatalf("crypto.CreateMasterKey: %v", err)
+	}
+	rec := &testEventRecorder{}
+	ca, err := New(Options{
+		Name:                "sshca-test",
+		PublicKeyEndpoint:   "https://ssh.example.com/ca",
+		CertificateEndpoint: "https://ssh.example.com/cert",
+		Store:               storage.New(dir, mk),
+		EventRecorder:       rec,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	newKey := func() string {
+		t.Helper()
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("ed25519.GenerateKey: %v", err)
+		}
+		sshPub, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatalf("ssh.NewPublicKey: %v", err)
+		}
+		return string(ssh.MarshalAuthorizedKey(sshPub))
+	}
+	validKey := newKey()
+	validKey2 := newKey()
+	caKey := string(ssh.MarshalAuthorizedKey(ca.signer.PublicKey()))
+
+	distinctKeys := func(n int) []string {
+		t.Helper()
+		keys := make([]string, n)
+		for i := range keys {
+			keys[i] = newKey()
+		}
+		return keys
+	}
+	// certKeys returns the authorized_keys encoding of the key in each
+	// certificate in body.
+	certKeys := func(t *testing.T, body []byte) []string {
+		t.Helper()
+		var out []string
+		for rest := body; len(rest) > 0; {
+			c, _, _, next, err := ssh.ParseAuthorizedKey(rest)
+			if err != nil {
+				t.Fatalf("ssh.ParseAuthorizedKey(cert %d): %v", len(out), err)
+			}
+			cert, ok := c.(*ssh.Certificate)
+			if !ok {
+				t.Fatalf("Parsed cert %d is %T", len(out), c)
+			}
+			out = append(out, string(ssh.MarshalAuthorizedKey(cert.Key)))
+			rest = next
+		}
+		return out
+	}
+
+	postFormBody := func(target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req.Header.Set("content-type", "application/x-www-form-urlencoded")
+		req = req.WithContext(fromctx.WithClaims(req.Context(), jwt.MapClaims{
+			"email": "alice@example.com",
+		}))
+		w := httptest.NewRecorder()
+		ca.ServeCertificate(w, req)
+		return w
+	}
+	postForm := func(values url.Values) *httptest.ResponseRecorder {
+		return postFormBody("https://ssh.example.com/cert", values.Encode())
+	}
+
+	postPlain := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "https://ssh.example.com/cert", strings.NewReader(body))
+		req.Header.Set("content-type", "text/plain")
+		req = req.WithContext(fromctx.WithClaims(req.Context(), jwt.MapClaims{
+			"email": "alice@example.com",
+		}))
+		w := httptest.NewRecorder()
+		ca.ServeCertificate(w, req)
+		return w
+	}
+
+	t.Run("missing key", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		values.Set("ttl", "180")
+		w := postForm(values)
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("valid key followed by invalid key", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		values.Add("key", validKey)
+		values.Add("key", "not a valid key")
+		w := postForm(values)
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("valid key followed by CA public key", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		values.Add("key", validKey)
+		values.Add("key", caKey)
+		w := postForm(values)
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if got, want := w.Body.String(), "key #2: invalid key\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("duplicate key", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		values.Add("key", validKey)
+		values.Add("key", validKey2)
+		values.Add("key", validKey)
+		w := postForm(values)
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if got, want := w.Body.String(), "key #3: duplicate key\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("error identifies the bad key", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		values.Add("key", validKey)
+		values.Add("key", "not a valid key")
+		w := postForm(values)
+		if got, want := w.Body.String(), "key #2: invalid key\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("error for a single key has no number", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		values.Add("key", "not a valid key")
+		w := postForm(values)
+		if got, want := w.Body.String(), "invalid key\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("key too large", func(t *testing.T) {
+		rec.events = nil
+		w := postPlain(validKey + "ssh-ed25519 " + strings.Repeat("A", maxKeySize) + "\n")
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if got, want := w.Body.String(), "key #2: key too large\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("form body too large", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		values.Set("key", strings.Repeat("a", maxRequestBodySize))
+		w := postForm(values)
+		if got, want := w.Code, http.StatusRequestEntityTooLarge; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("too many keys", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		for _, k := range distinctKeys(maxKeysPerRequest + 1) {
+			values.Add("key", k)
+		}
+		w := postForm(values)
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if got, want := w.Body.String(), "too many keys\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("maximum number of keys", func(t *testing.T) {
+		rec.events = nil
+		keys := distinctKeys(maxKeysPerRequest)
+		values := url.Values{}
+		for _, k := range keys {
+			values.Add("key", k)
+		}
+		w := postForm(values)
+		if got, want := w.Code, http.StatusOK; got != want {
+			t.Fatalf("status = %d, want %d: %s", got, want, w.Body)
+		}
+		if got, want := certKeys(t, w.Body.Bytes()), keys; !slices.Equal(got, want) {
+			t.Errorf("cert keys = %v, want %v", got, want)
+		}
+		if got, want := len(rec.events), maxKeysPerRequest; got != want {
+			t.Errorf("len(events) = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("repeated and multiline keys keep their order", func(t *testing.T) {
+		keys := distinctKeys(4)
+		values := url.Values{}
+		values.Add("key", keys[0]+"# comment\n"+keys[1])
+		values.Add("key", keys[2])
+		values.Add("key", "\n"+keys[3])
+		w := postForm(values)
+		if got, want := w.Code, http.StatusOK; got != want {
+			t.Fatalf("status = %d, want %d: %s", got, want, w.Body)
+		}
+		if got, want := certKeys(t, w.Body.Bytes()), keys; !slices.Equal(got, want) {
+			t.Errorf("cert keys = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("key and its own certificate", func(t *testing.T) {
+		key := newKey()
+		w := postPlain(key)
+		if got, want := w.Code, http.StatusOK; got != want {
+			t.Fatalf("status = %d, want %d: %s", got, want, w.Body)
+		}
+		cert := w.Body.String()
+		rec.events = nil
+		w = postPlain(key + cert)
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if got, want := w.Body.String(), "key #2: duplicate key\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("malformed form body", func(t *testing.T) {
+		rec.events = nil
+		w := postFormBody("https://ssh.example.com/cert", "key=%zz")
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("query string is ignored", func(t *testing.T) {
+		values := url.Values{}
+		values.Set("key", validKey)
+		w := postFormBody("https://ssh.example.com/cert?a=1;b=2&key=foo", values.Encode())
+		if got, want := w.Code, http.StatusOK; got != want {
+			t.Fatalf("status = %d, want %d: %s", got, want, w.Body)
+		}
+		if got, want := certKeys(t, w.Body.Bytes()), []string{validKey}; !slices.Equal(got, want) {
+			t.Errorf("cert keys = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("records one event per issued cert", func(t *testing.T) {
+		rec.events = nil
+		values := url.Values{}
+		values.Add("key", validKey)
+		values.Add("key", validKey2)
+		w := postForm(values)
+		if got, want := w.Code, http.StatusOK; got != want {
+			t.Fatalf("status = %d, want %d", got, want)
+		}
+		if got, want := len(rec.events), 2; got != want {
+			t.Errorf("len(events) = %d (%v), want %d", got, rec.events, want)
+		}
+	})
+
+	t.Run("text/plain empty or comments only", func(t *testing.T) {
+		for _, body := range []string{"", "   \n\r\n", "# only a comment\n"} {
+			rec.events = nil
+			w := postPlain(body)
+			if got, want := w.Code, http.StatusBadRequest; got != want {
+				t.Errorf("body=%q: status = %d, want %d", body, got, want)
+			}
+			if len(rec.events) != 0 {
+				t.Errorf("body=%q: events = %v, want none", body, rec.events)
+			}
+		}
+	})
+
+	t.Run("text/plain valid key followed by invalid line", func(t *testing.T) {
+		rec.events = nil
+		w := postPlain(validKey + "not a valid key\n")
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("text/plain too many keys", func(t *testing.T) {
+		rec.events = nil
+		w := postPlain(strings.Join(distinctKeys(maxKeysPerRequest+1), ""))
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if got, want := w.Body.String(), "too many keys\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("text/plain maximum number of keys", func(t *testing.T) {
+		keys := distinctKeys(maxKeysPerRequest)
+		w := postPlain(strings.Join(keys, ""))
+		if got, want := w.Code, http.StatusOK; got != want {
+			t.Fatalf("status = %d, want %d: %s", got, want, w.Body)
+		}
+		if got, want := certKeys(t, w.Body.Bytes()), keys; !slices.Equal(got, want) {
+			t.Errorf("cert keys = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("form fits the largest keys", func(t *testing.T) {
+		// Base64 keys of maxKeySize bytes. They aren't valid keys, but
+		// they must be rejected as such, not as a body that is too large.
+		var keys []string
+		for range maxKeysPerRequest {
+			b := make([]byte, maxKeySize)
+			if _, err := rand.Read(b); err != nil {
+				t.Fatalf("rand.Read: %v", err)
+			}
+			prefix := "ssh-ed25519 "
+			k := prefix + base64.StdEncoding.EncodeToString(b)
+			keys = append(keys, k[:maxKeySize]+"\n")
+		}
+		values := url.Values{}
+		values.Set("key", strings.Join(keys, ""))
+		values.Set("ttl", "180")
+		if got, max := len(values.Encode()), maxRequestBodySize; got > max {
+			t.Fatalf("form body is %d bytes, max %d", got, max)
+		}
+		w := postForm(values)
+		if got, want := w.Code, http.StatusBadRequest; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if got, want := w.Body.String(), "key #1: invalid key\n"; got != want {
+			t.Errorf("body = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("text/plain body too large", func(t *testing.T) {
+		rec.events = nil
+		w := postPlain(strings.Repeat("a", maxRequestBodySize+1))
+		if got, want := w.Code, http.StatusRequestEntityTooLarge; got != want {
+			t.Errorf("status = %d, want %d", got, want)
+		}
+		if len(rec.events) != 0 {
+			t.Errorf("events = %v, want none", rec.events)
+		}
+	})
+
+	t.Run("text/plain records one event per issued cert", func(t *testing.T) {
+		rec.events = nil
+		w := postPlain(validKey + validKey2)
+		if got, want := w.Code, http.StatusOK; got != want {
+			t.Fatalf("status = %d, want %d", got, want)
+		}
+		if got, want := len(rec.events), 2; got != want {
+			t.Errorf("len(events) = %d (%v), want %d", got, rec.events, want)
+		}
+	})
 }
 
 func TestDefaultKeyType(t *testing.T) {
