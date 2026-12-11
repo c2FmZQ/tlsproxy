@@ -34,7 +34,7 @@
   mTLS, and ECH, then run `ssh-cert` with no arguments to refresh missing or expiring certificates.
 * New `wssclient` CLI tool in `cmd/wssclient` (included in release binaries) that tunnels its stdin and stdout through
   a `webSockets` endpoint, e.g. as an SSH `ProxyCommand`. It can get an access token with OAuth 2.0 Device
-  Authorization and caches it until it expires. It supports mTLS, ECH, and HTTP proxies.
+  Authorization, and with `-cache-token`, cache it until it expires. It supports mTLS, ECH, and HTTP proxies.
 
 ### :wrench: Misc
 

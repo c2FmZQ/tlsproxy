@@ -192,7 +192,7 @@ func TestDeviceAuthAndTokenCache(t *testing.T) {
 	m := newMockServer(t)
 	cacheDir := t.TempDir()
 
-	r := m.run(t, cacheDir, "-client-id=cid", "-scopes=ws", "-qr=false", m.wsURL("/auth"))
+	r := m.run(t, cacheDir, "-client-id=cid", "-scopes=ws", "-qr=false", "-cache-token", m.wsURL("/auth"))
 	if r.err != nil {
 		t.Fatalf("run: %v\nstderr: %s", r.err, r.stderr.String())
 	}
@@ -212,7 +212,7 @@ func TestDeviceAuthAndTokenCache(t *testing.T) {
 	}
 
 	// The second run uses the cached token.
-	r = m.run(t, cacheDir, "-client-id=cid", "-scopes=ws", "-qr=false", m.wsURL("/auth"))
+	r = m.run(t, cacheDir, "-client-id=cid", "-scopes=ws", "-qr=false", "-cache-token", m.wsURL("/auth"))
 	if r.err != nil {
 		t.Fatalf("run: %v\nstderr: %s", r.err, r.stderr.String())
 	}
@@ -224,7 +224,7 @@ func TestDeviceAuthAndTokenCache(t *testing.T) {
 	}
 
 	// A different scope is a different cache entry.
-	if r = m.run(t, cacheDir, "-client-id=cid", "-scopes=other", "-qr=false", m.wsURL("/auth")); r.err != nil {
+	if r = m.run(t, cacheDir, "-client-id=cid", "-scopes=other", "-qr=false", "-cache-token", m.wsURL("/auth")); r.err != nil {
 		t.Fatalf("run: %v", r.err)
 	}
 	if got := m.authCalls.Load(); got != 2 {
@@ -235,11 +235,11 @@ func TestDeviceAuthAndTokenCache(t *testing.T) {
 func TestRejectedCachedTokenIsReplaced(t *testing.T) {
 	m := newMockServer(t)
 	cacheDir := t.TempDir()
-	if r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", m.wsURL("/auth")); r.err != nil {
+	if r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", "-cache-token", m.wsURL("/auth")); r.err != nil {
 		t.Fatalf("run: %v", r.err)
 	}
 	m.revokeAll()
-	r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", m.wsURL("/auth"))
+	r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", "-cache-token", m.wsURL("/auth"))
 	if r.err != nil {
 		t.Fatalf("run: %v\nstderr: %s", r.err, r.stderr.String())
 	}
@@ -251,19 +251,22 @@ func TestRejectedCachedTokenIsReplaced(t *testing.T) {
 	}
 }
 
-func TestCacheTokenDisabled(t *testing.T) {
-	m := newMockServer(t)
-	cacheDir := t.TempDir()
-	for range 2 {
-		if r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", "-cache-token=false", m.wsURL("/auth")); r.err != nil {
-			t.Fatalf("run: %v", r.err)
+// Tokens are only cached with -cache-token.
+func TestNoTokenCacheByDefault(t *testing.T) {
+	for _, args := range [][]string{nil, {"-cache-token=false"}} {
+		m := newMockServer(t)
+		cacheDir := t.TempDir()
+		for range 2 {
+			if r := m.run(t, cacheDir, append(append([]string{"-client-id=cid", "-qr=false"}, args...), m.wsURL("/auth"))...); r.err != nil {
+				t.Fatalf("run(%v): %v", args, r.err)
+			}
 		}
-	}
-	if got := m.authCalls.Load(); got != 2 {
-		t.Errorf("device authorizations = %d, want 2", got)
-	}
-	if files, _ := filepath.Glob(filepath.Join(cacheDir, "wssclient", "*")); len(files) != 0 {
-		t.Errorf("unexpected cache files: %v", files)
+		if got := m.authCalls.Load(); got != 2 {
+			t.Errorf("run(%v): device authorizations = %d, want 2", args, got)
+		}
+		if files, _ := filepath.Glob(filepath.Join(cacheDir, "wssclient", "*")); len(files) != 0 {
+			t.Errorf("run(%v): unexpected cache files: %v", args, files)
+		}
 	}
 }
 
@@ -279,7 +282,7 @@ func TestAuthFailureHints(t *testing.T) {
 	m.mu.Lock()
 	m.rejectAll = true
 	m.mu.Unlock()
-	r = m.run(t, cacheDir, "-client-id=cid", "-qr=false", m.wsURL("/auth"))
+	r = m.run(t, cacheDir, "-client-id=cid", "-qr=false", "-cache-token", m.wsURL("/auth"))
 	if r.err == nil || !strings.Contains(r.err.Error(), "-scopes") {
 		t.Errorf("run with rejected token = %v, want -scopes hint", r.err)
 	}
@@ -530,11 +533,12 @@ func TestWarnAboutSSHScope(t *testing.T) {
 		args []string
 		warn bool
 	}{
-		{args: []string{"-scopes=ssh"}, warn: true},
-		{args: []string{"-scopes=ws, ssh"}, warn: true},
+		{args: []string{"-scopes=ssh", "-cache-token"}, warn: true},
+		{args: []string{"-scopes=ws, ssh", "-cache-token"}, warn: true},
+		{args: []string{"-scopes=ssh"}, warn: false},
 		{args: []string{"-scopes=ssh", "-cache-token=false"}, warn: false},
-		{args: []string{"-scopes=ssh-tunnel"}, warn: false},
-		{args: nil, warn: false},
+		{args: []string{"-scopes=ssh-tunnel", "-cache-token"}, warn: false},
+		{args: []string{"-cache-token"}, warn: false},
 	} {
 		args := append([]string{"-client-id=cid", "-qr=false"}, tc.args...)
 		r := m.run(t, t.TempDir(), append(args, m.wsURL("/auth"))...)

@@ -100,7 +100,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	insecureDNS := fs.Bool("insecuredns", false, "Use insecure DNS.")
 	clientID := fs.String("client-id", "", "The OAuth2 client ID. When set, an access token is obtained with Device Authorization.")
 	scopes := fs.String("scopes", "", "Comma-separated OAuth2 scopes to request. They must include one of the endpoint's scopes.")
-	cacheToken := fs.Bool("cache-token", true, "Cache the access token until it expires.")
+	cacheToken := fs.Bool("cache-token", false, "Cache the access token on disk until it expires, so that later connections don't need a browser. Anyone who can read the file can use the token.")
 	showQR := fs.Bool("qr", true, "Show a QR code of the verification URL.")
 	browserFlag := fs.String("browser", "", "Command to open the verification URL (default $BROWSER; use \"none\" to disable).")
 	fs.Usage = func() {
@@ -161,7 +161,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	if *cacheToken {
 		dir, err := a.cacheDir()
 		if err != nil {
-			return fmt.Errorf("token cache: %w (use -cache-token=false to disable it)", err)
+			return fmt.Errorf("token cache: %w (run without -cache-token to not cache the token)", err)
 		}
 		cache = &tokenCache{dir: filepath.Join(dir, "wssclient"), now: a.now}
 	}
@@ -169,7 +169,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	// certificates.
 	const sshScope = "ssh"
 	if cache != nil && slices.Contains(splitCommaList(*scopes), sshScope) {
-		fmt.Fprintf(a.stderr, "Warning: -scopes includes %q, which tlsproxy's SSH CA accepts to issue SSH certificates. The cached access token could be used to get SSH certificates. Use a scope that only the WebSocket endpoint accepts, or -cache-token=false.\n", sshScope)
+		fmt.Fprintf(a.stderr, "Warning: -scopes includes %q, which tlsproxy's SSH CA accepts to issue SSH certificates. The cached access token could be used to get SSH certificates. Use a scope that only the WebSocket endpoint accepts, or don't use -cache-token.\n", sshScope)
 	}
 	auth := &authenticator{
 		app:      a,

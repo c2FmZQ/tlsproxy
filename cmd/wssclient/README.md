@@ -54,10 +54,11 @@ To connect to the built-in SSH jump host of
 
 ## Choosing scopes
 
-The cached access token is a bearer token: anyone who can read the file can
-use it, until it expires, for everything that its scopes allow on that host.
-When the WebSocket endpoint is a backend that `tlsproxy` forwards requests to,
-e.g. `sshterm-server`, the backend also receives the token.
+The access token is a bearer token: anyone who gets a copy can use it, until
+it expires, for everything that its scopes allow on that host. With
+`-cache-token`, it is stored in a file. When the WebSocket endpoint is a
+backend that `tlsproxy` forwards requests to, e.g. `sshterm-server`, the
+backend also receives the token.
 
 So request a scope that only the WebSocket endpoint accepts, e.g.
 `ssh-tunnel`:
@@ -66,8 +67,9 @@ So request a scope that only the WebSocket endpoint accepts, e.g.
   accepts tokens with the `ssh` scope, so a stolen copy of the token could be
   used to get new SSH certificates. When those certificates are also what
   authenticates the SSH connections through the tunnel, the token alone would
-  give SSH access. `ssh-cert` doesn't store its token, but `wssclient` does,
-  and it shows a warning when `-scopes` includes `ssh` and the token is cached.
+  give SSH access. `ssh-cert` doesn't store its token, but `wssclient` does
+  with `-cache-token`, and then it shows a warning when `-scopes` includes
+  `ssh`.
 * **Avoid the `sso` scope.** It is what SSO rules without `scopes` require
   from access tokens, so it is accepted on every path that such a rule
   covers, not only on the WebSocket endpoint. When `sso` isn't in the local
@@ -81,6 +83,11 @@ the endpoint's `scopes` don't affect web apps that use the same endpoint.
 
 ### Token lifetime and caching
 
+By default, `wssclient` doesn't store the access token, and each connection
+needs a browser authorization. That is fine for a single interactive
+connection. `-cache-token` trades some security for convenience: the token is
+stored on disk and reused by later connections until it expires.
+
 The local OIDC server's `tokenLifetime` (1 hour by default) limits how long a
 stolen token can be used. `wssclient` only reuses a cached token while more
 than a minute is left, so with a short lifetime, e.g. `5m`, new connections
@@ -88,20 +95,17 @@ need a new browser authorization every few minutes. Connections that are
 already open aren't affected when the token expires: the token is only checked
 when the connection is established.
 
-For a single interactive connection, `-cache-token=false` doesn't store the
-token at all. Each connection then needs a browser authorization.
-
 ## Usage
 
 ```console
 wssclient -client-id=wssclient -scopes=ssh-tunnel wss://ssh.example.com/ws
 ```
 
-The first time, `wssclient` shows a URL and a code to authorize access in a
-browser. Then it caches the access token in `<UserCacheDir>/wssclient/` until
-the token expires, so that later connections don't need a browser. If the
-server rejects a cached token, e.g. because it was revoked, `wssclient` gets a
-new one.
+`wssclient` shows a URL and a code to authorize access in a browser. With
+`-cache-token`, it also stores the access token in `<UserCacheDir>/wssclient/`
+until the token expires, so that later connections don't need a browser. If
+the server rejects a cached token, e.g. because it was revoked, `wssclient`
+gets a new one. See [Token lifetime and caching](#token-lifetime-and-caching).
 
 To use it with `ssh`, add this to `.ssh/config`:
 
@@ -126,7 +130,7 @@ Flags:
 
 * `-client-id=<id>`: The OAuth2 client ID. When set, an access token is obtained with Device Authorization.
 * `-scopes=<list>`: Comma-separated OAuth2 scopes to request. They must include one of the endpoint's `scopes`. See [Choosing scopes](#choosing-scopes).
-* `-cache-token=true|false`: Cache the access token until it expires (defaults to `true`).
+* `-cache-token`: Cache the access token on disk until it expires, so that later connections don't need a browser (defaults to `false`). See [Token lifetime and caching](#token-lifetime-and-caching).
 * `-qr=true|false`: Display a QR code of the verification URL (defaults to `true`).
 * `-browser=<cmd>`: Command to open the verification URL (defaults to `$BROWSER`; supports whitespace-separated arguments, `%s` URL substitution, and path-list-separated fallbacks; set to `""` or `none` to disable).
 * `-cert=<file>` / `-key=<file>`: TLS client certificate and key for mTLS.

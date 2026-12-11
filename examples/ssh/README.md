@@ -195,8 +195,9 @@ also use the built-in jump host, through its WebSocket endpoint `/_ws/sshterm-se
 for the WebSocket endpoint, and [`ssh-cert`](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/ssh-cert#readme) gets
 the SSH certificate that authenticates the user with the jump host and the target hosts.
 
-`wssclient` caches its access token on disk. The token must not have the `ssh` scope, which the `/cert` endpoint
-accepts: a stolen token would then be enough to get new SSH certificates, i.e. SSH access. Give the WebSocket endpoint
+`tlsproxy` forwards `wssclient`'s access token to `sshterm-server`, and with `-cache-token`, `wssclient` stores it on
+disk. The token must not have the `ssh` scope, which the `/cert` endpoint accepts: a stolen token would then be enough
+to get new SSH certificates, i.e. SSH access. Give the WebSocket endpoint
 its own scope instead, and use separate clients for `ssh-cert` and `wssclient`:
 
 ```yaml
@@ -240,9 +241,10 @@ tokens with the `sshterm-wss` scope, so neither token can be used in place of th
 `scopes`, so access tokens would need the `sso` scope there. `sso` isn't in the local OIDC server's `scopes`, so no
 access token can be used on the rest of the backend: it is only available to browser sessions.
 
-With `tokenLifetime: 5m`, `wssclient` can only reuse its cached token for a few minutes, after which new connections
-need a new browser authorization. Connections that are already open stay open. For a single interactive connection,
-add `-cache-token=false` to the `ProxyCommand` below to not store the token at all.
+By default, `wssclient` doesn't store the access token, and each connection needs a browser authorization, which is
+fine for a single interactive session. With `-cache-token` in the `ProxyCommand` below, later connections reuse the
+token until it expires; with `tokenLifetime: 5m`, that is only a few minutes. Connections that are already open stay
+open.
 
 Get a certificate with `ssh-cert config -base-url=https://ssh.example.com -client-id=ssh-cert ~/.ssh/id_ed25519.pub`
 and `ssh-cert`, then add this to `.ssh/config`:
