@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/go-test/deep"
+	yaml "gopkg.in/yaml.v3"
 )
 
 const demoCert = `-----BEGIN CERTIFICATE-----
@@ -715,5 +716,68 @@ func TestUsesTokenAlgorithm(t *testing.T) {
 		if got := cfg.usesTokenAlgorithm("ES384"); got != tc.want {
 			t.Errorf("usesTokenAlgorithm(%+v) = %v, want %v", tc.sso, got, tc.want)
 		}
+	}
+}
+
+func TestWebSocketsConfig(t *testing.T) {
+	var emptyScopes WebSocketConfig
+	if err := yaml.Unmarshal([]byte("endpoint: https://sso.example.com/ws\nscopes: []\n"), &emptyScopes); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		ws      WebSocketConfig
+		wantErr string
+	}{
+		{"no scopes, no SSO", WebSocketConfig{Endpoint: "https://open.example.com/ws"}, ""},
+		{"no scopes, SSO", WebSocketConfig{Endpoint: "https://sso.example.com/ws"}, ""},
+		{"scopes, SSO", WebSocketConfig{Endpoint: "https://sso.example.com/ws", Scopes: Strings{"wss"}}, ""},
+		{"scopes, no SSO", WebSocketConfig{Endpoint: "https://open.example.com/ws", Scopes: Strings{"wss"}}, "doesn't have SSO"},
+		{"empty scopes", WebSocketConfig{Endpoint: "https://sso.example.com/ws", Scopes: Strings{}}, "must not be empty"},
+		{"empty scopes from yaml", emptyScopes, "must not be empty"},
+		{"no backend", WebSocketConfig{Endpoint: "https://other.example.com/ws"}, "backend not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := tc.ws
+			ws.Address = "127.0.0.1:22"
+			cfg := &Config{
+				HTTPAddr: newPtr("localhost:0"),
+				TLSAddr:  newPtr("localhost:0"),
+				CacheDir: newPtr(t.TempDir()),
+				MaxOpen:  newPtr(100),
+				OIDCProviders: []*ConfigOIDC{
+					{
+						Name:          "test-idp",
+						AuthEndpoint:  "https://idp/authorization",
+						TokenEndpoint: "https://idp/token",
+						RedirectURL:   "https://example.com/redirect",
+						ClientID:      "CLIENTID",
+						ClientSecret:  "CLIENTSECRET",
+					},
+				},
+				WebSockets: []*WebSocketConfig{&ws},
+				Backends: []*Backend{
+					{
+						ServerNames: Strings{"open.example.com"},
+						Mode:        "LOCAL",
+					},
+					{
+						ServerNames: Strings{"sso.example.com"},
+						Mode:        "LOCAL",
+						SSO:         &BackendSSO{Provider: "test-idp"},
+					},
+				},
+			}
+			err := cfg.Check()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("Check() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Check() = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }
