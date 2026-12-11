@@ -40,6 +40,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -163,6 +164,12 @@ func (a *app) run(ctx context.Context, args []string) error {
 			return fmt.Errorf("token cache: %w (use -cache-token=false to disable it)", err)
 		}
 		cache = &tokenCache{dir: filepath.Join(dir, "wssclient"), now: a.now}
+	}
+	// sshScope is the scope that tlsproxy's SSH CA requires to issue
+	// certificates.
+	const sshScope = "ssh"
+	if cache != nil && slices.Contains(splitCommaList(*scopes), sshScope) {
+		fmt.Fprintf(a.stderr, "Warning: -scopes includes %q, which tlsproxy's SSH CA accepts to issue SSH certificates. The cached access token could be used to get SSH certificates. Use a scope that only the WebSocket endpoint accepts, or -cache-token=false.\n", sshScope)
 	}
 	auth := &authenticator{
 		app:      a,

@@ -523,3 +523,26 @@ func TestTunnelServerClosesWithoutCloseMessage(t *testing.T) {
 		t.Errorf("stdout = %q, want %q", out.String(), "bye")
 	}
 }
+
+func TestWarnAboutSSHScope(t *testing.T) {
+	m := newMockServer(t)
+	for _, tc := range []struct {
+		args []string
+		warn bool
+	}{
+		{args: []string{"-scopes=ssh"}, warn: true},
+		{args: []string{"-scopes=ws, ssh"}, warn: true},
+		{args: []string{"-scopes=ssh", "-cache-token=false"}, warn: false},
+		{args: []string{"-scopes=ssh-tunnel"}, warn: false},
+		{args: nil, warn: false},
+	} {
+		args := append([]string{"-client-id=cid", "-qr=false"}, tc.args...)
+		r := m.run(t, t.TempDir(), append(args, m.wsURL("/auth"))...)
+		if r.err != nil {
+			t.Fatalf("run(%v): %v", tc.args, r.err)
+		}
+		if got := strings.Contains(r.stderr.String(), `Warning: -scopes includes "ssh"`); got != tc.warn {
+			t.Errorf("run(%v) warning = %v, want %v\nstderr: %s", tc.args, got, tc.warn, r.stderr.String())
+		}
+	}
+}

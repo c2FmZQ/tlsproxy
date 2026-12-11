@@ -66,7 +66,8 @@ So request a scope that only the WebSocket endpoint accepts, e.g.
   accepts tokens with the `ssh` scope, so a stolen copy of the token could be
   used to get new SSH certificates. When those certificates are also what
   authenticates the SSH connections through the tunnel, the token alone would
-  give SSH access. `ssh-cert` doesn't store its token, but `wssclient` does.
+  give SSH access. `ssh-cert` doesn't store its token, but `wssclient` does,
+  and it shows a warning when `-scopes` includes `ssh` and the token is cached.
 * **Avoid the `sso` scope.** It is what SSO rules without `scopes` require
   from access tokens, so it is accepted on every path that such a rule
   covers, not only on the WebSocket endpoint.

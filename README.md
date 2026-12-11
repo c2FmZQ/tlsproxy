@@ -256,7 +256,7 @@ The `SSORule` object allows for fine-grained control over SSO enforcement based 
 *   `exceptions`: (Optional) List of strings. A list of path prefixes that are exempt from this rule.
 *   `forceReAuth`: (Optional) Duration. A time duration after which the user must re-authenticate, even if their session is still valid.
 *   `acl`: (Optional) List of strings. A list of email addresses or domains (e.g., `bob@example.com`, `@example.com`) that are allowed access. If not provided, all authenticated users are allowed.
-*   `scopes`: (Optional) List of strings. A list of scopes that the user must have to be granted access.
+*   `scopes`: (Optional) List of strings. Access tokens, e.g. from the local OIDC server, must have at least one of these scopes. If empty, they must have the `sso` scope. Users authenticated with a browser session have no scopes and aren't restricted. Local endpoints with their own scopes, e.g. the SSH CA's certificate endpoint (`ssh`), use those instead.
 
 **Example:**
 
@@ -523,7 +523,7 @@ Defines WebSocket endpoints:
 
 *   `endpoint`: String. WebSocket endpoint URL.
 *   `address`: String. Backend address for WebSocket connections.
-*   `scopes`: List of strings. Scopes for access control.
+*   `scopes`: (Optional) List of strings. Replaces the scopes of the backend's SSO rule for this endpoint: access tokens must have at least one of them. When set, users must be authenticated even if no SSO rule applies to the endpoint. Scopes only apply when the backend that serves the endpoint has SSO; without SSO, the endpoint is open to all clients.
 
 The [`wssclient`](./cmd/wssclient#readme) CLI tool tunnels its stdin and stdout through a WebSocket endpoint, e.g. as an
 SSH `ProxyCommand`. It can get an access token for the endpoint with OAuth 2.0 Device Authorization.

@@ -292,9 +292,19 @@ type Member struct {
 
 // WebSocketConfig specifies a WebSocket endpoint.
 type WebSocketConfig struct {
-	Endpoint string  `yaml:"endpoint"`
-	Address  string  `yaml:"address,omitempty"`
-	Scopes   Strings `yaml:"scopes,flow,omitempty"`
+	// Endpoint is the URL of the WebSocket endpoint, e.g.
+	// https://ssh.example.com/ws
+	Endpoint string `yaml:"endpoint"`
+	// Address is the address of the TCP server where connections are
+	// forwarded.
+	Address string `yaml:"address,omitempty"`
+	// Scopes replaces the scopes of the backend's SSO rule for this
+	// endpoint: access tokens must have at least one of them. When
+	// Scopes is set, users must be authenticated even if no SSO rule
+	// applies to the endpoint. See SSORule.Scopes.
+	// Scopes only applies when the backend that serves the endpoint has
+	// SSO. Without SSO, the endpoint is open to all clients.
+	Scopes Strings `yaml:"scopes,flow,omitempty"`
 }
 
 // Backend encapsulates the data of one backend.
@@ -779,8 +789,14 @@ type SSORule struct {
 	// If ACL is nil, all identities are allowed. If ACL is an empty list,
 	// nobody is allowed.
 	ACL *Strings `yaml:"acl,omitempty"`
-	// Scopes restricts access to user identities that have at least one of
-	// these scopes. If empty, there are no scope restrictions.
+	// Scopes restricts which access tokens are accepted, e.g. tokens
+	// issued by the local OIDC server: they must have at least one of
+	// these scopes. If empty, they must have the "sso" scope.
+	// Users authenticated with a browser session have no scopes, and
+	// Scopes doesn't restrict them.
+	// Local endpoints with their own scopes, e.g. the SSH CA's
+	// certificate endpoint or a WebSocket endpoint with scopes, use
+	// their scopes instead.
 	Scopes Strings `yaml:"scopes,flow,omitempty"`
 	// SkipLoginPage indicates that when authentication is required, the
 	// user is redirected to the provider's login page directly.
