@@ -525,6 +525,9 @@ Defines WebSocket endpoints:
 *   `address`: String. Backend address for WebSocket connections.
 *   `scopes`: List of strings. Scopes for access control.
 
+The [`wssclient`](./cmd/wssclient#readme) CLI tool tunnels its stdin and stdout through a WebSocket endpoint, e.g. as an
+SSH `ProxyCommand`. It can get an access token for the endpoint with OAuth 2.0 Device Authorization.
+
 ### ECH Configuration (`ECH` Object)
 
 The `ech` object configures Encrypted Client Hello (ECH). When enabled, `tlsproxy` acts as a Client-Facing Server for all backends.

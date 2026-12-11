@@ -1,0 +1,525 @@
+// MIT License
+//
+// Copyright (c) 2026 TTBT Enterprises LLC
+// Copyright (c) 2026 Robin Thellend <rthellend@rthellend.com>
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/c2FmZQ/websocket"
+
+	"github.com/c2FmZQ/tlsproxy/cmd/internal/deviceauth"
+)
+
+func makeToken(exp time.Time, id int32) string {
+	enc := base64.RawURLEncoding
+	payload, _ := json.Marshal(map[string]any{"exp": exp.Unix(), "jti": id})
+	return enc.EncodeToString([]byte(`{"alg":"none"}`)) + "." + enc.EncodeToString(payload) + ".sig"
+}
+
+// mockServer is a minimal tlsproxy: a local OIDC server with device
+// authorization, and WebSocket endpoints that echo one message and close.
+type mockServer struct {
+	server *httptest.Server
+
+	authCalls  atomic.Int32
+	tokenCalls atomic.Int32
+	wsCalls    atomic.Int32
+
+	mu          sync.Mutex
+	validTokens map[string]bool
+	// rejectAll makes the auth endpoint reject every token, like a
+	// token without the endpoint's scope.
+	rejectAll bool
+}
+
+func newMockServer(t *testing.T) *mockServer {
+	t.Helper()
+	m := &mockServer{validTokens: make(map[string]bool)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(deviceauth.OpenIDConfiguration{
+			DeviceAuthorizationEndpoint: m.server.URL + "/device/authorization",
+			TokenEndpoint:               m.server.URL + "/token",
+		})
+	})
+	mux.HandleFunc("/device/authorization", func(w http.ResponseWriter, r *http.Request) {
+		m.authCalls.Add(1)
+		json.NewEncoder(w).Encode(deviceauth.Response{
+			DeviceCode:      "dev-code",
+			UserCode:        "ABCD-EFGH",
+			VerificationURI: m.server.URL + "/device/verification",
+			ExpiresIn:       60,
+			Interval:        1,
+		})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		n := m.tokenCalls.Add(1)
+		token := makeToken(time.Now().Add(time.Hour), n)
+		m.mu.Lock()
+		m.validTokens[token] = true
+		m.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]string{"access_token": token, "token_type": "Bearer"})
+	})
+	mux.HandleFunc("/open", m.echo)
+	mux.HandleFunc("/auth", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		ok := !m.rejectAll && m.validTokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
+		m.mu.Unlock()
+		if !ok {
+			http.Error(w, "authentication required", http.StatusForbidden)
+			return
+		}
+		m.echo(w, r)
+	})
+	m.server = httptest.NewTLSServer(mux)
+	t.Cleanup(m.server.Close)
+	return m
+}
+
+func (m *mockServer) echo(w http.ResponseWriter, r *http.Request) {
+	m.wsCalls.Add(1)
+	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	mt, msg, err := conn.ReadMessage()
+	if err != nil || mt != websocket.BinaryMessage {
+		return
+	}
+	conn.WriteMessage(websocket.BinaryMessage, bytes.ToUpper(msg))
+	conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+	// Wait for the client's close reply.
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	conn.ReadMessage()
+}
+
+func (m *mockServer) wsURL(path string) string {
+	return "wss" + strings.TrimPrefix(m.server.URL, "https") + path
+}
+
+func (m *mockServer) revokeAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.validTokens)
+}
+
+type testRun struct {
+	stdout, stderr bytes.Buffer
+	err            error
+}
+
+func (m *mockServer) newApp(t *testing.T, cacheDir string, stdin string, run *testRun) *app {
+	pool := x509.NewCertPool()
+	pool.AddCert(m.server.Certificate())
+	return &app{
+		stdin:    strings.NewReader(stdin),
+		stdout:   &run.stdout,
+		stderr:   &run.stderr,
+		now:      time.Now,
+		getenv:   func(string) string { return "" },
+		cacheDir: func() (string, error) { return cacheDir, nil },
+		proxy:    func(*http.Request) (*url.URL, error) { return nil, nil },
+		openBrowser: func(string, string) error {
+			t.Error("unexpected browser launch")
+			return nil
+		},
+		newHTTPClient: func() (*http.Client, error) { return m.server.Client(), nil },
+		rootCAs:       func(tc *tls.Config) { tc.RootCAs = pool },
+	}
+}
+
+func (m *mockServer) run(t *testing.T, cacheDir string, args ...string) *testRun {
+	t.Helper()
+	var r testRun
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	r.err = m.newApp(t, cacheDir, "hello", &r).run(ctx, append([]string{"-insecuredns"}, args...))
+	return &r
+}
+
+func TestTunnelWithoutAuth(t *testing.T) {
+	m := newMockServer(t)
+	r := m.run(t, t.TempDir(), m.wsURL("/open"))
+	if r.err != nil {
+		t.Fatalf("run: %v\nstderr: %s", r.err, r.stderr.String())
+	}
+	if got, want := r.stdout.String(), "HELLO"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+}
+
+func TestDeviceAuthAndTokenCache(t *testing.T) {
+	m := newMockServer(t)
+	cacheDir := t.TempDir()
+
+	r := m.run(t, cacheDir, "-client-id=cid", "-scopes=ws", "-qr=false", m.wsURL("/auth"))
+	if r.err != nil {
+		t.Fatalf("run: %v\nstderr: %s", r.err, r.stderr.String())
+	}
+	if got, want := r.stdout.String(), "HELLO"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	// The instructions go to stderr: stdout is the tunnel.
+	if !strings.Contains(r.stderr.String(), "enter ABCD-EFGH as User Code") {
+		t.Errorf("stderr missing instructions: %q", r.stderr.String())
+	}
+	files, _ := filepath.Glob(filepath.Join(cacheDir, "wssclient", "*.token"))
+	if len(files) != 1 {
+		t.Fatalf("cached tokens = %v, want 1", files)
+	}
+	if fi, err := os.Stat(files[0]); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("token file mode = %v, %v, want 0600", fi.Mode().Perm(), err)
+	}
+
+	// The second run uses the cached token.
+	r = m.run(t, cacheDir, "-client-id=cid", "-scopes=ws", "-qr=false", m.wsURL("/auth"))
+	if r.err != nil {
+		t.Fatalf("run: %v\nstderr: %s", r.err, r.stderr.String())
+	}
+	if got := m.authCalls.Load(); got != 1 {
+		t.Errorf("device authorizations = %d, want 1", got)
+	}
+	if r.stderr.Len() != 0 {
+		t.Errorf("unexpected stderr: %q", r.stderr.String())
+	}
+
+	// A different scope is a different cache entry.
+	if r = m.run(t, cacheDir, "-client-id=cid", "-scopes=other", "-qr=false", m.wsURL("/auth")); r.err != nil {
+		t.Fatalf("run: %v", r.err)
+	}
+	if got := m.authCalls.Load(); got != 2 {
+		t.Errorf("device authorizations = %d, want 2", got)
+	}
+}
+
+func TestRejectedCachedTokenIsReplaced(t *testing.T) {
+	m := newMockServer(t)
+	cacheDir := t.TempDir()
+	if r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", m.wsURL("/auth")); r.err != nil {
+		t.Fatalf("run: %v", r.err)
+	}
+	m.revokeAll()
+	r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", m.wsURL("/auth"))
+	if r.err != nil {
+		t.Fatalf("run: %v\nstderr: %s", r.err, r.stderr.String())
+	}
+	if got := m.authCalls.Load(); got != 2 {
+		t.Errorf("device authorizations = %d, want 2", got)
+	}
+	if got, want := r.stdout.String(), "HELLO"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+}
+
+func TestCacheTokenDisabled(t *testing.T) {
+	m := newMockServer(t)
+	cacheDir := t.TempDir()
+	for range 2 {
+		if r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", "-cache-token=false", m.wsURL("/auth")); r.err != nil {
+			t.Fatalf("run: %v", r.err)
+		}
+	}
+	if got := m.authCalls.Load(); got != 2 {
+		t.Errorf("device authorizations = %d, want 2", got)
+	}
+	if files, _ := filepath.Glob(filepath.Join(cacheDir, "wssclient", "*")); len(files) != 0 {
+		t.Errorf("unexpected cache files: %v", files)
+	}
+}
+
+func TestAuthFailureHints(t *testing.T) {
+	m := newMockServer(t)
+	cacheDir := t.TempDir()
+
+	r := m.run(t, cacheDir, m.wsURL("/auth"))
+	if r.err == nil || !strings.Contains(r.err.Error(), "403") || !strings.Contains(r.err.Error(), "-client-id") {
+		t.Errorf("run without -client-id = %v, want 403 and -client-id hint", r.err)
+	}
+
+	m.mu.Lock()
+	m.rejectAll = true
+	m.mu.Unlock()
+	r = m.run(t, cacheDir, "-client-id=cid", "-qr=false", m.wsURL("/auth"))
+	if r.err == nil || !strings.Contains(r.err.Error(), "-scopes") {
+		t.Errorf("run with rejected token = %v, want -scopes hint", r.err)
+	}
+	// Only one device authorization: a new token isn't retried.
+	if got := m.authCalls.Load(); got != 1 {
+		t.Errorf("device authorizations = %d, want 1", got)
+	}
+	// The rejected token isn't cached.
+	if files, _ := filepath.Glob(filepath.Join(cacheDir, "wssclient", "*.token")); len(files) != 0 {
+		t.Errorf("rejected token was cached: %v", files)
+	}
+}
+
+func TestBrowser(t *testing.T) {
+	m := newMockServer(t)
+	for _, tc := range []struct {
+		args []string
+		env  string
+		want string
+	}{
+		{env: "env-browser", want: "env-browser"},
+		{args: []string{"-browser=my-browser"}, env: "env-browser", want: "my-browser"},
+		{args: []string{"-browser=none"}, env: "env-browser", want: ""},
+		{args: []string{"-browser="}, env: "env-browser", want: ""},
+		{env: "", want: ""},
+	} {
+		var r testRun
+		var launched string
+		a := m.newApp(t, t.TempDir(), "hello", &r)
+		a.getenv = func(k string) string {
+			if k == "BROWSER" {
+				return tc.env
+			}
+			return ""
+		}
+		a.openBrowser = func(browser, _ string) error {
+			launched = browser
+			return nil
+		}
+		args := append([]string{"-insecuredns", "-client-id=cid", "-qr=false"}, tc.args...)
+		if err := a.run(context.Background(), append(args, m.wsURL("/auth"))); err != nil {
+			t.Fatalf("run(%v): %v", tc.args, err)
+		}
+		if launched != tc.want {
+			t.Errorf("run(%v, BROWSER=%q) launched %q, want %q", tc.args, tc.env, launched, tc.want)
+		}
+	}
+}
+
+// connectProxy is an HTTP proxy that only supports CONNECT.
+func connectProxy(t *testing.T, connects *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+			return
+		}
+		connects.Add(1)
+		backend, err := net.Dial("tcp", r.Host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer backend.Close()
+		w.WriteHeader(http.StatusOK)
+		client, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer client.Close()
+		go io.Copy(backend, client)
+		io.Copy(client, backend)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestThroughProxy(t *testing.T) {
+	m := newMockServer(t)
+	var connects atomic.Int32
+	proxy := connectProxy(t, &connects)
+	proxyURL, _ := url.Parse(proxy.URL)
+
+	var r testRun
+	a := m.newApp(t, t.TempDir(), "hello", &r)
+	a.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	if err := a.run(context.Background(), []string{m.wsURL("/open")}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if got, want := r.stdout.String(), "HELLO"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got := connects.Load(); got != 1 {
+		t.Errorf("proxy CONNECTs = %d, want 1", got)
+	}
+
+	// ECH can't be negotiated through the proxy.
+	a = m.newApp(t, t.TempDir(), "hello", &r)
+	a.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	if err := a.run(context.Background(), []string{"-publicname=public.example.com", m.wsURL("/open")}); err == nil || !strings.Contains(err.Error(), "ECH") {
+		t.Errorf("run with ECH through proxy = %v, want ECH error", err)
+	}
+}
+
+func TestArgs(t *testing.T) {
+	m := newMockServer(t)
+	for _, tc := range []struct {
+		args    []string
+		wantErr string
+	}{
+		{args: nil, wantErr: "exactly one WebSocket URL"},
+		{args: []string{"wss://a/", "wss://b/"}, wantErr: "exactly one WebSocket URL"},
+		{args: []string{"-scopes=x", "wss://example.com/ws"}, wantErr: "-scopes requires -client-id"},
+		{args: []string{"-key=k", "wss://example.com/ws"}, wantErr: "both -key and -cert"},
+		{args: []string{"https://example.com/ws"}, wantErr: "scheme must be wss"},
+		{args: []string{"ws://example.com/ws"}, wantErr: "wss is required"},
+		{args: []string{"wss://user@example.com/ws"}, wantErr: "user info"},
+	} {
+		var r testRun
+		err := m.newApp(t, t.TempDir(), "", &r).run(context.Background(), tc.args)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("run(%v) = %v, want %q", tc.args, err, tc.wantErr)
+		}
+	}
+}
+
+func TestParseWebSocketURL(t *testing.T) {
+	for raw, wantBase := range map[string]string{
+		"wss://example.com/ws":      "https://example.com",
+		"wss://example.com:8443/ws": "https://example.com:8443",
+		"ws://localhost:8080/ws":    "http://localhost:8080",
+		"ws://127.0.0.1/ws":         "http://127.0.0.1",
+	} {
+		_, base, err := parseWebSocketURL(raw)
+		if err != nil {
+			t.Errorf("parseWebSocketURL(%q): %v", raw, err)
+			continue
+		}
+		if base.String() != wantBase {
+			t.Errorf("parseWebSocketURL(%q) base = %q, want %q", raw, base, wantBase)
+		}
+	}
+}
+
+func TestVersionFlag(t *testing.T) {
+	var r testRun
+	a := &app{stdout: &r.stdout, stderr: &r.stderr}
+	if err := a.run(context.Background(), []string{"-v"}); err != nil {
+		t.Fatalf("-v: %v", err)
+	}
+	if !strings.HasPrefix(r.stdout.String(), Version+" ") {
+		t.Errorf("unexpected -v output: %q", r.stdout.String())
+	}
+}
+
+func TestTokenCache(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	c := &tokenCache{dir: filepath.Join(t.TempDir(), "wssclient"), now: func() time.Time { return now }}
+	base, cid := "https://example.com", "cid"
+
+	if got := c.load(base, cid, nil); got != "" {
+		t.Errorf("load from empty cache = %q", got)
+	}
+	for _, tc := range []struct {
+		token string
+		want  bool
+	}{
+		{token: makeToken(now.Add(time.Hour), 1), want: true},
+		{token: makeToken(now.Add(30*time.Second), 2), want: false}, // within the margin
+		{token: makeToken(now.Add(-time.Hour), 3), want: false},
+		{token: "not-a-jwt", want: false},
+		{token: "a.!!!.c", want: false},
+		{token: "a." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"x"}`)) + ".c", want: false}, // no exp
+	} {
+		if err := c.save(base, cid, []string{"b", "a"}, tc.token); err != nil {
+			t.Fatalf("save: %v", err)
+		}
+		// Scope order doesn't matter.
+		got := c.load(base, cid, []string{"a", "b"})
+		if (got == tc.token) != tc.want || (!tc.want && got != "") {
+			t.Errorf("load(%q) = %q, want cached=%v", tc.token, got, tc.want)
+		}
+	}
+	c.remove(base, cid, []string{"a", "b"})
+	if files, _ := filepath.Glob(filepath.Join(c.dir, "*")); len(files) != 0 {
+		t.Errorf("files left after remove: %v", files)
+	}
+
+	// A nil cache stores nothing.
+	var nc *tokenCache
+	if err := nc.save(base, cid, nil, "x"); err != nil || nc.load(base, cid, nil) != "" {
+		t.Errorf("nil cache: save=%v", err)
+	}
+	nc.remove(base, cid, nil)
+}
+
+func TestTunnelReportsServerError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.WriteMessage(websocket.TextMessage, []byte("text"))
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		conn.ReadMessage()
+	}))
+	defer srv.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := tunnel(context.Background(), conn, strings.NewReader(""), &out); err == nil || !strings.Contains(err.Error(), fmt.Sprint(websocket.TextMessage)) {
+		t.Errorf("tunnel = %v, want unexpected message type error", err)
+	}
+}
+
+// tlsproxy closes the TCP connection without a close message when its
+// backend closes the connection. That is the end of the stream, not an
+// error.
+func TestTunnelServerClosesWithoutCloseMessage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		conn.WriteMessage(websocket.BinaryMessage, []byte("bye"))
+		conn.NetConn().Close()
+	}))
+	defer srv.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := tunnel(context.Background(), conn, strings.NewReader(""), &out); err != nil {
+		t.Errorf("tunnel = %v, want nil", err)
+	}
+	if out.String() != "bye" {
+		t.Errorf("stdout = %q, want %q", out.String(), "bye")
+	}
+}
