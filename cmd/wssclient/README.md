@@ -70,7 +70,8 @@ So request a scope that only the WebSocket endpoint accepts, e.g.
   and it shows a warning when `-scopes` includes `ssh` and the token is cached.
 * **Avoid the `sso` scope.** It is what SSO rules without `scopes` require
   from access tokens, so it is accepted on every path that such a rule
-  covers, not only on the WebSocket endpoint.
+  covers, not only on the WebSocket endpoint. When `sso` isn't in the local
+  OIDC server's `scopes`, access tokens can't be used on those paths at all.
 * Use a different client ID than `ssh-cert`. Removing a client from the
   local OIDC server's `clients` revokes all the tokens issued to it.
 
@@ -78,8 +79,17 @@ A token only gets the requested scopes that are in the local OIDC server's
 `scopes`. Requests authenticated with a browser session have no scopes, so
 the endpoint's `scopes` don't affect web apps that use the same endpoint.
 
-Use `-cache-token=false` to not store the token at all, at the cost of a
-browser round-trip for every connection.
+### Token lifetime and caching
+
+The local OIDC server's `tokenLifetime` (1 hour by default) limits how long a
+stolen token can be used. `wssclient` only reuses a cached token while more
+than a minute is left, so with a short lifetime, e.g. `5m`, new connections
+need a new browser authorization every few minutes. Connections that are
+already open aren't affected when the token expires: the token is only checked
+when the connection is established.
+
+For a single interactive connection, `-cache-token=false` doesn't store the
+token at all. Each connection then needs a browser authorization.
 
 ## Usage
 

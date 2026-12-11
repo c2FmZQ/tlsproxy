@@ -225,6 +225,8 @@ backends:
       - alice@example.com
       - bob@example.com
     localOIDCServer:
+      # Limits how long a stolen access token can be used.
+      tokenLifetime: 5m
       scopes:
       - ssh         # Only for ssh-cert.
       - sshterm-wss # Only for wssclient.
@@ -234,7 +236,13 @@ backends:
 ```
 
 The `/cert` endpoint only accepts access tokens with the `ssh` scope, and the WebSocket endpoints only accept access
-tokens with the `sshterm-wss` scope, so neither token can be used in place of the other.
+tokens with the `sshterm-wss` scope, so neither token can be used in place of the other. The other rule has no
+`scopes`, so access tokens would need the `sso` scope there. `sso` isn't in the local OIDC server's `scopes`, so no
+access token can be used on the rest of the backend: it is only available to browser sessions.
+
+With `tokenLifetime: 5m`, `wssclient` can only reuse its cached token for a few minutes, after which new connections
+need a new browser authorization. Connections that are already open stay open. For a single interactive connection,
+add `-cache-token=false` to the `ProxyCommand` below to not store the token at all.
 
 Get a certificate with `ssh-cert config -base-url=https://ssh.example.com -client-id=ssh-cert ~/.ssh/id_ed25519.pub`
 and `ssh-cert`, then add this to `.ssh/config`:
