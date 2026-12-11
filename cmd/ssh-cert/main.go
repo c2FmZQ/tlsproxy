@@ -35,7 +35,6 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"runtime"
 	"slices"
@@ -45,6 +44,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
+
+	"github.com/c2FmZQ/tlsproxy/cmd/internal/deviceauth"
 )
 
 // Version is set with -ldflags="-X main.Version=${VERSION}"
@@ -86,60 +87,6 @@ func (b *optionalBool) Set(s string) error {
 
 func (b *optionalBool) IsBoolFlag() bool { return true }
 
-// buildBrowserArgs constructs the command arguments for a single browser
-// candidate, expanding "%s" placeholders with verifyURL (per the $BROWSER
-// convention) or appending verifyURL if no placeholder is present.
-func buildBrowserArgs(fields []string, verifyURL string) []string {
-	var args []string
-	substituted := false
-	for _, arg := range fields[1:] {
-		if strings.Contains(arg, "%s") {
-			arg = strings.ReplaceAll(arg, "%s", verifyURL)
-			substituted = true
-		}
-		args = append(args, arg)
-	}
-	if !substituted {
-		args = append(args, verifyURL)
-	}
-	return args
-}
-
-// launchBrowser starts a browser command asynchronously so it does not block
-// token polling. browserSpec may contain whitespace-separated arguments (with
-// optional "%s" URL substitution) and, following the $BROWSER convention, OS
-// path-list-separated fallback commands.
-func launchBrowser(browserSpec, verifyURL string) error {
-	var lastErr error
-	for candidate := range strings.SplitSeq(browserSpec, string(os.PathListSeparator)) {
-		fields := strings.Fields(candidate)
-		if len(fields) == 0 {
-			continue
-		}
-		bin, err := exec.LookPath(fields[0])
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		cmd := exec.Command(bin, buildBrowserArgs(fields, verifyURL)...)
-		if err := cmd.Start(); err != nil {
-			lastErr = err
-			continue
-		}
-		go cmd.Wait()
-		return nil
-	}
-	if lastErr != nil {
-		return lastErr
-	}
-	return fmt.Errorf("empty browser command %q", browserSpec)
-}
-
-func isBrowserDisabled(spec string) bool {
-	s := strings.TrimSpace(spec)
-	return s == "" || strings.EqualFold(s, "none")
-}
-
 func defaultApp() *app {
 	return &app{
 		stdin:       os.Stdin,
@@ -147,7 +94,7 @@ func defaultApp() *app {
 		stderr:      os.Stderr,
 		now:         time.Now,
 		newClient:   newHTTPClient,
-		openBrowser: launchBrowser,
+		openBrowser: deviceauth.LaunchBrowser,
 		getenv:      os.Getenv,
 	}
 }
@@ -246,15 +193,15 @@ func (a *app) run(ctx context.Context, args []string) error {
 	var browser string
 	switch {
 	case visited["browser"]:
-		if !isBrowserDisabled(*browserFlag) {
+		if !deviceauth.BrowserDisabled(*browserFlag) {
 			browser = strings.TrimSpace(*browserFlag)
 		}
 	case cfg.Browser != nil:
-		if !isBrowserDisabled(*cfg.Browser) {
+		if !deviceauth.BrowserDisabled(*cfg.Browser) {
 			browser = strings.TrimSpace(*cfg.Browser)
 		}
 	default:
-		if env := a.getenv("BROWSER"); !isBrowserDisabled(env) {
+		if env := a.getenv("BROWSER"); !deviceauth.BrowserDisabled(env) {
 			browser = strings.TrimSpace(env)
 		}
 	}
@@ -311,35 +258,19 @@ func (a *app) refreshCerts(ctx context.Context, cfg *Config, opts refreshOptions
 		return err
 	}
 
-	reqCtx, reqCancel := context.WithTimeout(ctx, 30*time.Second)
-	scopes := cfg.scopes()
-	authResp, err := requestDeviceAuth(reqCtx, client, cfg.DeviceAuthEndpoint, cfg.ClientID, scopes)
-	reqCancel()
-	if err != nil {
-		return err
+	flow := &deviceauth.Flow{
+		Client:             client,
+		DeviceAuthEndpoint: cfg.DeviceAuthEndpoint,
+		TokenEndpoint:      cfg.TokenEndpoint,
+		ClientID:           cfg.ClientID,
+		Scopes:             cfg.scopes(),
+		Out:                a.stdout,
+		Err:                a.stderr,
+		ShowQR:             opts.showQR,
+		Browser:            opts.browser,
+		OpenBrowser:        a.openBrowser,
 	}
-	verifyURL, err := authResp.verifyURL()
-	if err != nil {
-		return err
-	}
-
-	if opts.showQR {
-		if err := writeQRCode(a.stdout, verifyURL); err != nil {
-			fmt.Fprintf(a.stderr, "Warning: could not render QR code: %v\n", err)
-		}
-	}
-	if len(scopes) > 0 {
-		fmt.Fprintf(a.stdout, "Requesting access to: %s\n", strings.Join(scopes, ","))
-	}
-	fmt.Fprintf(a.stdout, "Open this URL and enter %s as User Code to authorize access:\n\n  %s\n\n", authResp.UserCode, verifyURL)
-
-	if opts.browser != "" {
-		if err := a.openBrowser(opts.browser, verifyURL); err != nil {
-			fmt.Fprintf(a.stderr, "Warning: %s: %v\n", opts.browser, err)
-		}
-	}
-
-	token, err := pollDeviceToken(ctx, client, cfg.TokenEndpoint, cfg.ClientID, authResp)
+	token, err := flow.Token(ctx)
 	if err != nil {
 		return err
 	}
@@ -503,11 +434,11 @@ func (a *app) runConfig(ctx context.Context, defaultPath string, args []string) 
 	if cfg.BaseURL == "" {
 		return errors.New("base URL is required (use -base-url)")
 	}
-	if err := validateHTTPURL(cfg.BaseURL); err != nil {
+	if err := deviceauth.ValidateURL(cfg.BaseURL); err != nil {
 		return fmt.Errorf("base URL: %w", err)
 	}
 	if cfg.CertEndpoint != "" {
-		if err := validateHTTPURL(cfg.CertEndpoint); err != nil {
+		if err := deviceauth.ValidateURL(cfg.CertEndpoint); err != nil {
 			return fmt.Errorf("cert endpoint: %w", err)
 		}
 	}
@@ -578,7 +509,7 @@ func (a *app) runConfig(ctx context.Context, defaultPath string, args []string) 
 	discoverCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	doc, err := discoverOIDC(discoverCtx, client, cfg.BaseURL)
+	doc, err := deviceauth.Discover(discoverCtx, client, cfg.BaseURL)
 	if err != nil {
 		return err
 	}
