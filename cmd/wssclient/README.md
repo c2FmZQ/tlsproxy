@@ -41,16 +41,49 @@ backends:
       scopes:
       - ssh-tunnel
       clients:
-      - id: myclientid123
+      - id: wssclient
 ```
 
 The access token is only valid on the host where it was issued, so the
-WebSocket endpoint must be on the same host as the local OIDC server.
+WebSocket endpoint must be on the same host as the local OIDC server. Use a
+scope that is only for this endpoint: see [Choosing scopes](#choosing-scopes).
+
+To connect to the built-in SSH jump host of
+[`sshterm-server`](https://github.com/c2FmZQ/sshterm#readme), see the
+[SSH example](../../examples/ssh#5-command-line-ssh-through-the-jump-host-wssclient).
+
+## Choosing scopes
+
+The cached access token is a bearer token: anyone who can read the file can
+use it, until it expires, for everything that its scopes allow on that host.
+When the WebSocket endpoint is a backend that `tlsproxy` forwards requests to,
+e.g. `sshterm-server`, the backend also receives the token.
+
+So request a scope that only the WebSocket endpoint accepts, e.g.
+`ssh-tunnel`:
+
+* **Never request the `ssh` scope.** The SSH CA's certificate endpoint
+  accepts tokens with the `ssh` scope, so a stolen copy of the token could be
+  used to get new SSH certificates. When those certificates are also what
+  authenticates the SSH connections through the tunnel, the token alone would
+  give SSH access. `ssh-cert` doesn't store its token, but `wssclient` does.
+* **Avoid the `sso` scope.** It is what SSO rules without `scopes` require
+  from access tokens, so it is accepted on every path that such a rule
+  covers, not only on the WebSocket endpoint.
+* Use a different client ID than `ssh-cert`. Removing a client from the
+  local OIDC server's `clients` revokes all the tokens issued to it.
+
+A token only gets the requested scopes that are in the local OIDC server's
+`scopes`. Requests authenticated with a browser session have no scopes, so
+the endpoint's `scopes` don't affect web apps that use the same endpoint.
+
+Use `-cache-token=false` to not store the token at all, at the cost of a
+browser round-trip for every connection.
 
 ## Usage
 
 ```console
-wssclient -client-id=myclientid123 -scopes=ssh-tunnel wss://ssh.example.com/ws
+wssclient -client-id=wssclient -scopes=ssh-tunnel wss://ssh.example.com/ws
 ```
 
 The first time, `wssclient` shows a URL and a code to authorize access in a
@@ -63,7 +96,7 @@ To use it with `ssh`, add this to `.ssh/config`:
 
 ```
 Host ssh.example.com
-  ProxyCommand /path/to/wssclient -client-id=myclientid123 -scopes=ssh-tunnel wss://%h/ws
+  ProxyCommand /path/to/wssclient -client-id=wssclient -scopes=ssh-tunnel wss://%h/ws
 ```
 
 Then run:
@@ -81,7 +114,7 @@ endpoint that only requires mTLS.
 Flags:
 
 * `-client-id=<id>`: The OAuth2 client ID. When set, an access token is obtained with Device Authorization.
-* `-scopes=<list>`: Comma-separated OAuth2 scopes to request. They must include one of the endpoint's `scopes`.
+* `-scopes=<list>`: Comma-separated OAuth2 scopes to request. They must include one of the endpoint's `scopes`. See [Choosing scopes](#choosing-scopes).
 * `-cache-token=true|false`: Cache the access token until it expires (defaults to `true`).
 * `-qr=true|false`: Display a QR code of the verification URL (defaults to `true`).
 * `-browser=<cmd>`: Command to open the verification URL (defaults to `$BROWSER`; supports whitespace-separated arguments, `%s` URL substitution, and path-list-separated fallbacks; set to `""` or `none` to disable).

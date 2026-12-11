@@ -5,6 +5,7 @@ TLSPROXY can facilitate remote access with SSH in a variety of ways.
 * It can proxy SSH connections over TLS. See [tlsclient](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/tlsclient#readme).
 * It can proxy the [sshterm](https://github.com/c2FmZQ/sshterm#readme) web application and built-in jump host via `sshterm-server`.
 * It can issue SSH Certificates with SSO credentials, via the web UI or the [ssh-cert](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/ssh-cert#readme) CLI tool.
+* It can proxy SSH connections over WebSockets, with SSO authentication. See [wssclient](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/wssclient#readme).
 
 ## SSH Certificate Authority
 
@@ -186,3 +187,71 @@ ssh-keygen -t ed25519 -N "" -f data/sshterm/host_key
 ```
 
 Once running, open `https://ssh.example.com/` in your browser and connect directly to any permitted host (e.g. `ssh user@host1.example.com`); `sshterm` will automatically tunnel through the built-in `ssh.example.com-wss` jump host using the certificate issued by `tlsproxy`.
+
+### 5. Command-line `ssh` through the jump host (`wssclient`)
+
+With [`wssclient`](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/wssclient#readme), the regular `ssh` command can
+also use the built-in jump host, through its WebSocket endpoint `/_ws/sshterm-server`. `wssclient` gets an access token
+for the WebSocket endpoint, and [`ssh-cert`](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/ssh-cert#readme) gets
+the SSH certificate that authenticates the user with the jump host and the target hosts.
+
+`wssclient` caches its access token on disk. The token must not have the `ssh` scope, which the `/cert` endpoint
+accepts: a stolen token would then be enough to get new SSH certificates, i.e. SSH access. Give the WebSocket endpoint
+its own scope instead, and use separate clients for `ssh-cert` and `wssclient`:
+
+```yaml
+backends:
+- serverNames:
+  - ssh.example.com
+  mode: http
+  addresses:
+  - sshterm-server:8080
+  sso:
+    provider: sso-provider # definition omitted for this example
+    rules:
+    # Access tokens need the sshterm-wss scope for the WebSocket endpoints.
+    # Browser sessions have no scopes, so the web app isn't affected.
+    - paths:
+      - /_ws/
+      scopes:
+      - sshterm-wss
+      acl:
+      - alice@example.com
+      - bob@example.com
+    - exceptions:
+      - /ssh.webmanifest
+      - /ssh.png
+      acl:
+      - alice@example.com
+      - bob@example.com
+    localOIDCServer:
+      scopes:
+      - ssh         # Only for ssh-cert.
+      - sshterm-wss # Only for wssclient.
+      clients:
+      - id: ssh-cert
+      - id: wssclient
+```
+
+The `/cert` endpoint only accepts access tokens with the `ssh` scope, and the WebSocket endpoints only accept access
+tokens with the `sshterm-wss` scope, so neither token can be used in place of the other.
+
+Get a certificate with `ssh-cert config -base-url=https://ssh.example.com -client-id=ssh-cert ~/.ssh/id_ed25519.pub`
+and `ssh-cert`, then add this to `.ssh/config`:
+
+```
+Host ssh.example.com-wss
+  HostName ssh.example.com
+  HostKeyAlias ssh.example.com-wss
+  ProxyCommand /path/to/wssclient -client-id=wssclient -scopes=sshterm-wss wss://ssh.example.com/_ws/sshterm-server
+
+Host host1.example.com host2.example.com
+  ProxyJump ssh.example.com-wss
+```
+
+`HostKeyAlias` keeps the jump host's key (`data/sshterm/host_key.pub`) separate from any other SSH server reachable as
+`ssh.example.com`. Then run:
+
+```console
+ssh user@host1.example.com
+```
