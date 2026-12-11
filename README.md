@@ -694,7 +694,7 @@ sshCertificateAuthorities:
 
 Once an SSH CA is configured in TLSPROXY, users can obtain SSH certificates through a web interface. Navigate to the `certificateEndpoint` (e.g., `https://ssh.example.com/cert`) in your browser. You will be prompted to enter or open one or more SSH public keys (up to 10), and TLSPROXY will issue a signed certificate for each of them if you are authorized.
 
-Alternatively, the [`ssh-cert`](./ssh-cert#readme) CLI tool can be used to obtain and refresh certificates from the command line using OAuth 2.0 Device Authorization. Configure it once with `ssh-cert config`, and then run `ssh-cert` with no arguments to refresh any missing or expiring certificates next to their public keys (e.g. `~/.ssh/id_ed25519-cert.pub` for `~/.ssh/id_ed25519.pub`).
+Alternatively, the [`ssh-cert`](./cmd/ssh-cert#readme) CLI tool can be used to obtain and refresh certificates from the command line using OAuth 2.0 Device Authorization. Configure it once with `ssh-cert config`, and then run `ssh-cert` with no arguments to refresh any missing or expiring certificates next to their public keys (e.g. `~/.ssh/id_ed25519-cert.pub` for `~/.ssh/id_ed25519.pub`).
 
 ### 5.6. Setting up PKI (Public Key Infrastructure)
 

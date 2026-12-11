@@ -2,9 +2,9 @@
 
 TLSPROXY can facilitate remote access with SSH in a variety of ways.
 
-* It can proxy SSH connections over TLS. See [tlsclient](https://github.com/c2FmZQ/tlsproxy/tree/main/tlsclient#readme).
+* It can proxy SSH connections over TLS. See [tlsclient](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/tlsclient#readme).
 * It can proxy the [sshterm](https://github.com/c2FmZQ/sshterm#readme) web application and built-in jump host via `sshterm-server`.
-* It can issue SSH Certificates with SSO credentials, via the web UI or the [ssh-cert](https://github.com/c2FmZQ/tlsproxy/tree/main/ssh-cert#readme) CLI tool.
+* It can issue SSH Certificates with SSO credentials, via the web UI or the [ssh-cert](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/ssh-cert#readme) CLI tool.
 
 ## SSH Certificate Authority
 

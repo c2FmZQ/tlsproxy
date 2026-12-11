@@ -9,7 +9,7 @@ matching `tlsclient`.
 ## Installation
 
 ```console
-go install github.com/c2FmZQ/tlsproxy/ssh-cert@latest
+go install github.com/c2FmZQ/tlsproxy/cmd/ssh-cert@latest
 ```
 
 Or download a prebuilt binary from the GitHub Releases page.

@@ -32,7 +32,7 @@ for os in android darwin linux; do
   for arch in amd64 arm64 arm; do
     basename="bin/tlsclient-${os}-${arch}"
     echo "Building ${basename}"
-    GOOS="${os}" GOARCH="${arch}" go build -a -trimpath "${flag}" -tags "${tags}" -o "${basename}" ./tlsclient
+    GOOS="${os}" GOARCH="${arch}" go build -a -trimpath "${flag}" -tags "${tags}" -o "${basename}" ./cmd/tlsclient
     if [[ $? == 0 ]]; then
       sha256sum "${basename}" | cut -d " " -f1 > "${basename}.sha256"
       sign "${basename}"
@@ -44,7 +44,7 @@ for os in android darwin linux; do
   for arch in amd64 arm64 arm; do
     basename="bin/ssh-cert-${os}-${arch}"
     echo "Building ${basename}"
-    GOOS="${os}" GOARCH="${arch}" go build -a -trimpath "${flag}" -tags "${tags}" -o "${basename}" ./ssh-cert
+    GOOS="${os}" GOARCH="${arch}" go build -a -trimpath "${flag}" -tags "${tags}" -o "${basename}" ./cmd/ssh-cert
     if [[ $? == 0 ]]; then
       sha256sum "${basename}" | cut -d " " -f1 > "${basename}.sha256"
       sign "${basename}"
