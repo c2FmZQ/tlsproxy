@@ -25,28 +25,23 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"crypto/tls"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/c2FmZQ/tlsproxy/cmd/internal/clienttls"
+	"github.com/c2FmZQ/tlsproxy/cmd/internal/deviceauth"
 )
 
 const (
 	defaultRefreshMargin = time.Minute
 	defaultScope         = "ssh"
-	maxDiscoverySize     = 1 << 20
 )
 
 // Config holds the saved configuration for ssh-cert.
@@ -214,79 +209,46 @@ func expandPath(p string) (string, error) {
 	return filepath.Abs(p)
 }
 
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func validateHTTPURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("invalid URL %q: %w", raw, err)
-	}
-	if u.Host == "" {
-		return fmt.Errorf("invalid URL %q: missing host", raw)
-	}
-	switch u.Scheme {
-	case "https":
-		return nil
-	case "http":
-		if isLoopbackHost(u.Hostname()) {
-			return nil
-		}
-		return fmt.Errorf("invalid URL %q: https is required (http is only allowed for localhost)", raw)
-	default:
-		return fmt.Errorf("invalid URL %q: scheme must be https", raw)
+// tlsOptions returns the TLS client settings of the config.
+func (c *Config) tlsOptions() clienttls.Options {
+	return clienttls.Options{
+		CertFile:      c.TLSCert,
+		KeyFile:       c.TLSKey,
+		ECH:           c.ECH,
+		ECHPublicName: c.ECHPublicName,
+		InsecureDNS:   c.InsecureDNS,
 	}
 }
 
 func (c *Config) validateTLSSyntax() error {
-	if (c.TLSKey == "") != (c.TLSCert == "") {
-		return errors.New("both -key and -cert must be specified together for mTLS")
-	}
-	if c.ECH != "" {
-		if _, err := base64.StdEncoding.DecodeString(c.ECH); err != nil {
-			return fmt.Errorf("invalid base64 ECH config list: %w", err)
-		}
-	}
-	return nil
+	return c.tlsOptions().Validate()
 }
 
 func (c *Config) validateTLSFiles() error {
-	if err := c.validateTLSSyntax(); err != nil {
-		return err
-	}
-	if c.TLSKey != "" {
-		if _, err := tls.LoadX509KeyPair(c.TLSCert, c.TLSKey); err != nil {
-			return fmt.Errorf("load TLS client key pair: %w", err)
-		}
-	}
-	return nil
+	_, err := c.tlsOptions().TLSConfig()
+	return err
 }
 
 func (c *Config) validate() error {
 	if c.BaseURL == "" {
 		return errors.New("baseUrl must be set")
 	}
-	if err := validateHTTPURL(c.BaseURL); err != nil {
+	if err := deviceauth.ValidateURL(c.BaseURL); err != nil {
 		return fmt.Errorf("baseUrl: %w", err)
 	}
-	if err := validateHTTPURL(c.certEndpoint()); err != nil {
+	if err := deviceauth.ValidateURL(c.certEndpoint()); err != nil {
 		return fmt.Errorf("certEndpoint: %w", err)
 	}
 	if c.DeviceAuthEndpoint == "" {
 		return errors.New("deviceAuthEndpoint must be set (run 'ssh-cert config' to discover it)")
 	}
-	if err := validateHTTPURL(c.DeviceAuthEndpoint); err != nil {
+	if err := deviceauth.ValidateURL(c.DeviceAuthEndpoint); err != nil {
 		return fmt.Errorf("deviceAuthEndpoint: %w", err)
 	}
 	if c.TokenEndpoint == "" {
 		return errors.New("tokenEndpoint must be set (run 'ssh-cert config' to discover it)")
 	}
-	if err := validateHTTPURL(c.TokenEndpoint); err != nil {
+	if err := deviceauth.ValidateURL(c.TokenEndpoint); err != nil {
 		return fmt.Errorf("tokenEndpoint: %w", err)
 	}
 	if c.ClientID == "" {
@@ -302,56 +264,4 @@ func (c *Config) validate() error {
 		return errors.New("refreshMargin must not be negative")
 	}
 	return c.validateTLSSyntax()
-}
-
-type openIDConfiguration struct {
-	Issuer                      string   `json:"issuer"`
-	DeviceAuthorizationEndpoint string   `json:"device_authorization_endpoint"`
-	TokenEndpoint               string   `json:"token_endpoint"`
-	ScopesSupported             []string `json:"scopes_supported"`
-}
-
-// discoverOIDC fetches <baseURL>/.well-known/openid-configuration and returns
-// the discovered endpoints.
-func discoverOIDC(ctx context.Context, client *http.Client, baseURL string) (*openIDConfiguration, error) {
-	discoveryURL := strings.TrimRight(baseURL, "/") + "/.well-known/openid-configuration"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discoveryURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("create discovery request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch %s: %w", discoveryURL, err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoverySize+1))
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", discoveryURL, err)
-	}
-	if len(body) > maxDiscoverySize {
-		return nil, fmt.Errorf("%s: response too large", discoveryURL)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch %s: HTTP %d: %s", discoveryURL, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var doc openIDConfiguration
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, fmt.Errorf("decode %s: %w", discoveryURL, err)
-	}
-	if doc.DeviceAuthorizationEndpoint == "" {
-		return nil, fmt.Errorf("%s: missing device_authorization_endpoint", discoveryURL)
-	}
-	if err := validateHTTPURL(doc.DeviceAuthorizationEndpoint); err != nil {
-		return nil, fmt.Errorf("%s: device_authorization_endpoint: %w", discoveryURL, err)
-	}
-	if doc.TokenEndpoint == "" {
-		return nil, fmt.Errorf("%s: missing token_endpoint", discoveryURL)
-	}
-	if err := validateHTTPURL(doc.TokenEndpoint); err != nil {
-		return nil, fmt.Errorf("%s: token_endpoint: %w", discoveryURL, err)
-	}
-	return &doc, nil
 }

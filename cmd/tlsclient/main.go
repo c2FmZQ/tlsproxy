@@ -27,9 +27,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -38,12 +35,11 @@ import (
 	"net"
 	"os"
 	"runtime"
-	"slices"
-	"time"
 
 	"github.com/c2FmZQ/ech"
 	"github.com/c2FmZQ/ech/quic"
-	"golang.org/x/crypto/ocsp"
+
+	"github.com/c2FmZQ/tlsproxy/cmd/internal/clienttls"
 )
 
 // Version is set with -ldflags="-X main.Version=${VERSION}"
@@ -72,18 +68,19 @@ func main() {
 	}
 	addr := flag.Arg(0)
 
-	var certs []tls.Certificate
-	if *key != "" && *cert != "" {
-		c, err := tls.LoadX509KeyPair(*cert, *key)
-		if err != nil {
-			log.Fatalf("ERR: %v", err)
-		}
-		certs = append(certs, c)
+	opts := clienttls.Options{
+		CertFile:      *cert,
+		KeyFile:       *key,
+		ECH:           *echFlag,
+		ECHPublicName: *echPublicName,
+		InsecureDNS:   *insecureDNS,
 	}
-
-	var protos []string
+	tc, err := opts.TLSConfig()
+	if err != nil {
+		log.Fatalf("ERR: %v", err)
+	}
 	if *alpn != "" {
-		protos = append(protos, *alpn)
+		tc.NextProtos = []string{*alpn}
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -95,71 +92,9 @@ func main() {
 	if *serverName == "" {
 		*serverName = host
 	}
-	tc := &tls.Config{
-		Certificates: certs,
-		NextProtos:   protos,
-		ServerName:   *serverName,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			if !*verifyOCSP {
-				return nil
-			}
-			if len(cs.OCSPResponse) == 0 {
-				return errors.New("no ocsp response")
-			}
-			// Use the verified chain, not the certs sent by the server.
-			if len(cs.VerifiedChains) == 0 || len(cs.VerifiedChains[0]) == 0 {
-				return errors.New("no verified chain")
-			}
-			chain := cs.VerifiedChains[0]
-			cert, issuer := chain[0], chain[0]
-			if len(chain) > 1 {
-				issuer = chain[1]
-			}
-			resp, err := ocsp.ParseResponseForCert(cs.OCSPResponse, cert, issuer)
-			if err != nil {
-				return err
-			}
-			now := time.Now()
-			// The response must be signed by the issuer or by a
-			// delegated responder (RFC 6960 section 4.2.2.2).
-			if rc := resp.Certificate; rc != nil && !rc.Equal(issuer) {
-				if err := rc.CheckSignatureFrom(issuer); err != nil {
-					return fmt.Errorf("ocsp responder certificate signature: %w", err)
-				}
-				if !slices.Contains(rc.ExtKeyUsage, x509.ExtKeyUsageOCSPSigning) {
-					return errors.New("ocsp responder is not authorized")
-				}
-				if now.Before(rc.NotBefore) || now.After(rc.NotAfter) {
-					return errors.New("ocsp responder certificate is expired or not yet valid")
-				}
-			}
-			if !resp.NextUpdate.IsZero() {
-				if now.After(resp.NextUpdate) {
-					return errors.New("ocsp response is expired")
-				}
-			} else if now.Sub(resp.ThisUpdate) > 24*time.Hour {
-				return errors.New("ocsp response without NextUpdate is too old")
-			}
-			if resp.ThisUpdate.After(now.Add(5 * time.Minute)) {
-				return errors.New("ocsp response is not yet valid")
-			}
-			if resp.Status != ocsp.Good {
-				return errors.New("ocsp response status is not good")
-			}
-			return nil
-		},
-	}
-	if *echFlag != "" {
-		configList, err := base64.StdEncoding.DecodeString(*echFlag)
-		if err != nil {
-			log.Fatalf("ERR: --ech decoding error: %v", err)
-		}
-		tc.EncryptedClientHelloConfigList = configList
-	}
-
-	resolver := ech.DefaultResolver
-	if *insecureDNS {
-		resolver = ech.InsecureGoResolver()
+	tc.ServerName = *serverName
+	if *verifyOCSP {
+		tc.VerifyConnection = clienttls.VerifyOCSP
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -167,9 +102,7 @@ func main() {
 
 	if *useQUIC {
 		dialer := quic.NewDialer(nil)
-		dialer.RequireECH = *echFlag != "" || *echPublicName != ""
-		dialer.PublicName = *echPublicName
-		dialer.Resolver = resolver
+		clienttls.ConfigureDialer(opts, dialer)
 		conn, err := dialer.Dial(ctx, "udp", target, tc)
 		if err != nil {
 			log.Fatalf("ERR Dial: %v", err)
@@ -193,9 +126,7 @@ func main() {
 	}
 
 	dialer := ech.NewDialer()
-	dialer.RequireECH = *echFlag != "" || *echPublicName != ""
-	dialer.PublicName = *echPublicName
-	dialer.Resolver = resolver
+	clienttls.ConfigureDialer(opts, dialer)
 	conn, err := dialer.Dial(ctx, "tcp", target, tc)
 	if err != nil {
 		log.Fatalf("ERR Dial: %v", err)

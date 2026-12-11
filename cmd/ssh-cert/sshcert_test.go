@@ -26,20 +26,11 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
-	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -51,8 +42,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/c2FmZQ/ech"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/c2FmZQ/tlsproxy/cmd/internal/deviceauth"
 )
 
 func genSSHKeyPair(t *testing.T) (ssh.PublicKey, ssh.Signer) {
@@ -97,60 +89,6 @@ func signSSHCert(t *testing.T, ca ssh.Signer, pub ssh.PublicKey, validAfter, val
 		t.Fatalf("SignCert: %v", err)
 	}
 	return ssh.MarshalAuthorizedKey(cert)
-}
-
-func genTestTLSCert(t *testing.T, dir, prefix string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, isCA bool) (certFile, keyFile string, cert *x509.Certificate, key *ecdsa.PrivateKey) {
-	t.Helper()
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("ecdsa.GenerateKey: %v", err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: prefix},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
-		DNSNames:     []string{"localhost"},
-	}
-	if isCA {
-		tmpl.IsCA = true
-		tmpl.BasicConstraintsValid = true
-		tmpl.KeyUsage |= x509.KeyUsageCertSign
-	} else {
-		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}
-	}
-	parent := tmpl
-	signer := priv
-	if caCert != nil && caKey != nil {
-		parent = caCert
-		signer = caKey
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &priv.PublicKey, signer)
-	if err != nil {
-		t.Fatalf("CreateCertificate: %v", err)
-	}
-	parsed, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatalf("ParseCertificate: %v", err)
-	}
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	keyDER, err := x509.MarshalECPrivateKey(priv)
-	if err != nil {
-		t.Fatalf("MarshalECPrivateKey: %v", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-
-	certFile = filepath.Join(dir, prefix+".crt")
-	keyFile = filepath.Join(dir, prefix+".key")
-	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
-		t.Fatalf("WriteFile(%s): %v", certFile, err)
-	}
-	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
-		t.Fatalf("WriteFile(%s): %v", keyFile, err)
-	}
-	return certFile, keyFile, parsed, priv
 }
 
 func TestCertPathForKey(t *testing.T) {
@@ -304,6 +242,12 @@ func TestConfigSaveLoadAndPermissions(t *testing.T) {
 	}
 }
 
+type tokenResponse struct {
+	AccessToken string `json:"access_token,omitempty"`
+	TokenType   string `json:"token_type,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
 type mockSSHServer struct {
 	server        *httptest.Server
 	ca            ssh.Signer
@@ -341,7 +285,7 @@ func newMockSSHServer(t *testing.T, clientID string) *mockSSHServer {
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		m.discoveryCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(openIDConfiguration{
+		json.NewEncoder(w).Encode(deviceauth.OpenIDConfiguration{
 			Issuer:                      m.server.URL,
 			DeviceAuthorizationEndpoint: m.server.URL + "/device/authorization",
 			TokenEndpoint:               m.server.URL + "/token",
@@ -359,7 +303,7 @@ func newMockSSHServer(t *testing.T, clientID string) *mockSSHServer {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(deviceAuthResponse{
+		json.NewEncoder(w).Encode(deviceauth.Response{
 			DeviceCode:              "dev-code-123",
 			UserCode:                "ABCD-EFGH",
 			VerificationURI:         m.server.URL + "/device/verification",
@@ -374,7 +318,7 @@ func newMockSSHServer(t *testing.T, clientID string) *mockSSHServer {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if r.Form.Get("grant_type") != deviceGrantType || r.Form.Get("device_code") != "dev-code-123" || r.Form.Get("client_id") != m.clientID {
+		if r.Form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:device_code" || r.Form.Get("device_code") != "dev-code-123" || r.Form.Get("client_id") != m.clientID {
 			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(tokenResponse{Error: "invalid_request"})
 			return
@@ -726,134 +670,6 @@ func TestBatchingMoreThan10KeysAndPartialFailure(t *testing.T) {
 	}
 }
 
-func TestPollDeviceTokenErrorsAndPending(t *testing.T) {
-	mock := newMockSSHServer(t, "poll-client")
-
-	// 1. authorization_pending followed by success.
-	mock.pendingResponses = 1
-	auth := &deviceAuthResponse{DeviceCode: "dev-code-123", Interval: 1, ExpiresIn: 10}
-	tok, err := pollDeviceToken(context.Background(), mock.server.Client(), mock.server.URL+"/token", "poll-client", auth)
-	if err != nil {
-		t.Fatalf("pollDeviceToken(pending->ok): %v", err)
-	}
-	if tok != mock.expectedToken {
-		t.Errorf("token = %q, want %q", tok, mock.expectedToken)
-	}
-
-	// 2. access_denied.
-	mock.denyAuth = true
-	if _, err := pollDeviceToken(context.Background(), mock.server.Client(), mock.server.URL+"/token", "poll-client", auth); err == nil || !strings.Contains(err.Error(), "denied") {
-		t.Errorf("expected access_denied error, got: %v", err)
-	}
-
-	// 3. expired_token.
-	mock.denyAuth = false
-	mock.expireToken = true
-	if _, err := pollDeviceToken(context.Background(), mock.server.Client(), mock.server.URL+"/token", "poll-client", auth); err == nil || !strings.Contains(err.Error(), "expired") {
-		t.Errorf("expected expired_token error, got: %v", err)
-	}
-}
-
-func TestVerifyURLValidation(t *testing.T) {
-	bad := []string{
-		"",
-		"-evil",
-		"javascript:alert(1)",
-		"https://example.com/\nfoo",
-		"ftp://example.com/verify",
-	}
-	for _, u := range bad {
-		r := &deviceAuthResponse{VerificationURI: u}
-		if _, err := r.verifyURL(); err == nil {
-			t.Errorf("verifyURL(%q) unexpectedly succeeded", u)
-		}
-	}
-	good := &deviceAuthResponse{
-		VerificationURI:         "https://ssh.example.com/device/verification",
-		VerificationURIComplete: "https://ssh.example.com/device/verification?user_code=1234",
-	}
-	got, err := good.verifyURL()
-	if err != nil || got != good.VerificationURIComplete {
-		t.Errorf("verifyURL = (%q, %v), want %q", got, err, good.VerificationURIComplete)
-	}
-}
-
-func TestNewHTTPClientMTLSAndECH(t *testing.T) {
-	dir := t.TempDir()
-	_, _, caCert, caKey := genTestTLSCert(t, dir, "ca", nil, nil, true)
-	srvCertFile, srvKeyFile, _, _ := genTestTLSCert(t, dir, "server", caCert, caKey, false)
-	cliCertFile, cliKeyFile, _, _ := genTestTLSCert(t, dir, "client", caCert, caKey, false)
-
-	srvTLS, err := tls.LoadX509KeyPair(srvCertFile, srvKeyFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(caCert)
-
-	var gotClientCN string
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
-			gotClientCN = r.TLS.PeerCertificates[0].Subject.CommonName
-		}
-		w.Write([]byte("ok"))
-	}))
-	srv.TLS = &tls.Config{
-		Certificates: []tls.Certificate{srvTLS},
-		ClientCAs:    pool,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-	}
-	srv.StartTLS()
-	defer srv.Close()
-
-	cfg := &Config{
-		TLSKey:      cliKeyFile,
-		TLSCert:     cliCertFile,
-		InsecureDNS: true,
-	}
-	client, err := newHTTPClient(cfg)
-	if err != nil {
-		t.Fatalf("newHTTPClient: %v", err)
-	}
-	// Trust our test CA on the ech.Transport's TLSConfig.
-	et := client.Transport.(*ech.Transport)
-	et.TLSConfig.RootCAs = pool
-
-	resp, err := client.Get(srv.URL)
-	if err != nil {
-		t.Fatalf("mTLS GET failed: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if gotClientCN != "client" {
-		t.Errorf("server saw client CN = %q, want %q", gotClientCN, "client")
-	}
-
-	// Verify ECH fields are wired properly on ech.Transport.
-	echBytes := []byte("fake-ech-config-list")
-	echCfg := &Config{
-		ECH:           base64.StdEncoding.EncodeToString(echBytes),
-		ECHPublicName: "public.example.com",
-		InsecureDNS:   true,
-	}
-	echClient, err := newHTTPClient(echCfg)
-	if err != nil {
-		t.Fatalf("newHTTPClient(ech): %v", err)
-	}
-	echTransport := echClient.Transport.(*ech.Transport)
-	if !echTransport.Dialer.RequireECH {
-		t.Error("expected RequireECH = true")
-	}
-	if echTransport.Dialer.PublicName != "public.example.com" {
-		t.Errorf("PublicName = %q", echTransport.Dialer.PublicName)
-	}
-	if !bytes.Equal(echTransport.TLSConfig.EncryptedClientHelloConfigList, echBytes) {
-		t.Errorf("ECHConfigList mismatch")
-	}
-}
-
 func TestVersionFlag(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	a := &app{stdout: &stdout, stderr: &stderr}
@@ -950,64 +766,7 @@ func TestNoOpRunSkipsMissingMTLSFiles(t *testing.T) {
 	}
 }
 
-func TestLaunchBrowserNonBlockingAndFallback(t *testing.T) {
-	dir := t.TempDir()
-	outFile := filepath.Join(dir, "url.txt")
-	// Script records its args and sleeps briefly so cmd.Run() would block
-	// while cmd.Start() returns immediately.
-	script := filepath.Join(dir, "fake-browser.sh")
-	body := fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\nsleep 2\n", outFile)
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	spec := "nonexistent-browser-for-test" + string(os.PathListSeparator) + script + " --new-window"
-	start := time.Now()
-	if err := launchBrowser(spec, "https://ssh.example.com/verify"); err != nil {
-		t.Fatalf("launchBrowser: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed >= time.Second {
-		t.Errorf("launchBrowser blocked for %v; expected immediate return", elapsed)
-	}
-
-	// Wait briefly for the script to write outFile.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if data, err := os.ReadFile(outFile); err == nil && len(data) > 0 {
-			got := strings.TrimSpace(string(data))
-			want := "--new-window https://ssh.example.com/verify"
-			if got != want {
-				t.Errorf("browser args = %q, want %q", got, want)
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("fake browser did not write %s", outFile)
-}
-
-func TestWriteQRCodeColors(t *testing.T) {
-	var buf bytes.Buffer
-	if err := writeQRCode(&buf, "https://ssh.example.com/device/verification?user_code=ABCD"); err != nil {
-		t.Fatalf("writeQRCode: %v", err)
-	}
-	s := buf.String()
-	if !strings.Contains(s, "\x1b[30;107m") || !strings.Contains(s, "\x1b[0m") {
-		t.Errorf("QR output missing ANSI black-on-white color escapes")
-	}
-}
-
-func TestBrowserDisableAndPercentS(t *testing.T) {
-	// %s substitution vs default append.
-	got := buildBrowserArgs([]string{"firefox", "--new-tab", "%s"}, "https://ssh.example.com/v")
-	if want := "--new-tab https://ssh.example.com/v"; strings.Join(got, " ") != want {
-		t.Errorf("buildBrowserArgs(%%s) = %q, want %q", strings.Join(got, " "), want)
-	}
-	got = buildBrowserArgs([]string{"firefox", "--new-window"}, "https://ssh.example.com/v")
-	if want := "--new-window https://ssh.example.com/v"; strings.Join(got, " ") != want {
-		t.Errorf("buildBrowserArgs(append) = %q, want %q", strings.Join(got, " "), want)
-	}
-
+func TestBrowserSelection(t *testing.T) {
 	dir := t.TempDir()
 	keyPath, _ := writeSSHPubKey(t, dir, "id_ed25519.pub")
 	cfgPath := filepath.Join(dir, "config.yaml")
@@ -1113,44 +872,6 @@ func TestShortCertificateWarnsAgainstRefreshMargin(t *testing.T) {
 	}
 }
 
-func TestValidateHTTPURLRejectsRemoteHTTP(t *testing.T) {
-	for _, u := range []string{
-		"https://ssh.example.com",
-		"http://localhost:8080",
-		"http://127.0.0.1:8080",
-		"http://[::1]:8080",
-	} {
-		if err := validateHTTPURL(u); err != nil {
-			t.Errorf("validateHTTPURL(%q) unexpected error: %v", u, err)
-		}
-	}
-	for _, u := range []string{
-		"http://ssh.example.com",
-		"http://192.168.1.10/cert",
-		"ftp://ssh.example.com",
-	} {
-		if err := validateHTTPURL(u); err == nil {
-			t.Errorf("validateHTTPURL(%q) unexpectedly succeeded", u)
-		}
-	}
-}
-
-func TestRedirectErrorIncludesScheme(t *testing.T) {
-	client, err := newHTTPClient(&Config{InsecureDNS: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req1, _ := http.NewRequest(http.MethodGet, "http://example.com/cert", nil)
-	req2, _ := http.NewRequest(http.MethodGet, "https://example.com/cert", nil)
-	err = client.CheckRedirect(req2, []*http.Request{req1})
-	if err == nil {
-		t.Fatal("expected redirect error")
-	}
-	if !strings.Contains(err.Error(), "http://example.com") || !strings.Contains(err.Error(), "https://example.com") {
-		t.Errorf("redirect error missing schemes: %v", err)
-	}
-}
-
 func TestLoadConfigRejectsUnknownFields(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yaml")
@@ -1160,41 +881,6 @@ func TestLoadConfigRejectsUnknownFields(t *testing.T) {
 	}
 	if _, err := loadConfig(cfgPath); err == nil || !strings.Contains(err.Error(), "certEndpont") {
 		t.Errorf("expected unknown field error for certEndpont, got: %v", err)
-	}
-}
-
-type flakyRoundTripper struct {
-	failCount int
-	calls     int
-	base      http.RoundTripper
-}
-
-func (f *flakyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	f.calls++
-	if f.calls <= f.failCount {
-		return nil, io.ErrUnexpectedEOF
-	}
-	return f.base.RoundTrip(req)
-}
-
-func TestPollDeviceTokenRetriesTransientNetworkErrors(t *testing.T) {
-	mock := newMockSSHServer(t, "retry-client")
-	auth := &deviceAuthResponse{DeviceCode: "dev-code-123", Interval: 1, ExpiresIn: 30}
-
-	// 1 transient error -> succeeds on retry.
-	rt := &flakyRoundTripper{failCount: 1, base: mock.server.Client().Transport}
-	tok, err := pollDeviceToken(context.Background(), &http.Client{Transport: rt}, mock.server.URL+"/token", "retry-client", auth)
-	if err != nil {
-		t.Fatalf("pollDeviceToken(1 transient error): %v", err)
-	}
-	if tok != mock.expectedToken || rt.calls != 2 {
-		t.Errorf("tok=%q calls=%d, want %q, 2", tok, rt.calls, mock.expectedToken)
-	}
-
-	// maxPollNetworkErrors consecutive errors -> returns error.
-	rt2 := &flakyRoundTripper{failCount: maxPollNetworkErrors, base: mock.server.Client().Transport}
-	if _, err := pollDeviceToken(context.Background(), &http.Client{Transport: rt2}, mock.server.URL+"/token", "retry-client", auth); err == nil {
-		t.Errorf("expected error after %d consecutive network failures", maxPollNetworkErrors)
 	}
 }
 
