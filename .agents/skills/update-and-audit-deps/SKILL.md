@@ -49,7 +49,7 @@ Run the helper script [`scripts/diff-go-deps.sh`](./scripts/diff-go-deps.sh) aga
 For each upgraded module (delegate to parallel `research` subagents if multiple large diffs exist):
 
 1. **Read the upstream diff** (`/tmp/tlsproxy-dep-audit/<module>.diff`) and the surrounding upstream package code in `GOMODCACHE`.
-2. **Read every call site** in `tlsproxy` (`proxy/`, `certmanager/`, `jwks/`) and `tlsclient/` that interacts with the upgraded module.
+2. **Read every call site** in `tlsproxy` (`proxy/`, `certmanager/`, `jwks/`) and the CLI tools (`cmd/`) that interacts with the upgraded module.
 3. **Evaluate against supply-chain threats and the `tlsproxy` / `tlsclient` threat model**:
    - **Supply-Chain & Suspicious Code Inspection (Must Pass Before Any Build/Test)**:
      - Check for newly added or modified `init()` functions, `os/exec` commands, `syscall` / `unsafe` / `reflect` abuse, `//go:linkname` or `//go:cgo_*` directives, CGo/assembly files, obfuscated strings or encoded payloads (base64/hex blobs), unexpected outbound network calls (`net`, `net/http`), environment variable access (`os.Getenv`, `os.Environ`), or unexpected filesystem reads/writes.
