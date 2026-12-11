@@ -11,6 +11,8 @@
   isn't a valid key. Before, lines that weren't valid keys were skipped.
 * The SSH CA's certificate endpoint rejects `application/x-www-form-urlencoded` request bodies that can't be parsed.
 * `examples/ssh/get-ssh-cert.sh` has been removed and replaced by the standalone `ssh-cert` CLI tool.
+* The configuration is rejected when a `webSockets` endpoint has no backend for its host, when its `scopes` is an empty
+  list, or when it has `scopes` and its backend doesn't have SSO. See Security fixes.
 * `tlsclient` has moved to `cmd/tlsclient`. Install it with
   `go install github.com/c2FmZQ/tlsproxy/cmd/tlsclient@latest`. The release binaries keep their names.
 
@@ -36,8 +38,18 @@
   a `webSockets` endpoint, e.g. as an SSH `ProxyCommand`. It can get an access token with OAuth 2.0 Device
   Authorization, and with `-cache-token`, cache it until it expires. It supports mTLS, ECH, and HTTP proxies.
 
+### :lock: Security fixes
+
+* `webSockets` endpoints with `scopes: []` accepted access tokens with any scope, e.g. an `ssh` token from `ssh-cert`.
+  Without `scopes`, access tokens need the `sso` scope.
+* `webSockets` endpoints with `scopes` on a backend without SSO were open to all clients: the scopes were ignored.
+  Both configurations are now rejected.
+
 ### :wrench: Misc
 
+* Fix the documented default `tokenLifetime` of the local OIDC server: it is 1 hour, not 10 minutes.
+* Clarify the documentation of the SSO rules' `scopes`: access tokens need the `sso` scope when a rule has no
+  `scopes`, and browser sessions are never restricted by scopes.
 * Fix the translation of `textarea` placeholders, e.g. on the SSH certificate page, which were inserted as text
   content instead.
 

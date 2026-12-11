@@ -101,6 +101,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	clientID := fs.String("client-id", "", "The OAuth2 client ID. When set, an access token is obtained with Device Authorization.")
 	scopes := fs.String("scopes", "", "Comma-separated OAuth2 scopes to request. They must include one of the endpoint's scopes.")
 	cacheToken := fs.Bool("cache-token", false, "Cache the access token on disk until it expires, so that later connections don't need a browser. Anyone who can read the file can use the token.")
+	oidcURL := fs.String("oidc-url", "", "The base URL of the OIDC server, when it isn't the root of the WebSocket URL's host, e.g. with a local OIDC server's pathPrefix. It must be on the same host.")
 	showQR := fs.Bool("qr", true, "Show a QR code of the verification URL.")
 	browserFlag := fs.String("browser", "", "Command to open the verification URL (default $BROWSER; use \"none\" to disable).")
 	fs.Usage = func() {
@@ -125,8 +126,21 @@ func (a *app) run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if *clientID == "" && *scopes != "" {
-		return errors.New("-scopes requires -client-id")
+	if *clientID == "" {
+		for _, f := range []struct {
+			name string
+			set  bool
+		}{{"scopes", *scopes != ""}, {"cache-token", *cacheToken}, {"oidc-url", *oidcURL != ""}} {
+			if f.set {
+				return fmt.Errorf("-%s requires -client-id", f.name)
+			}
+		}
+	}
+	authURL := baseURL.String()
+	if *oidcURL != "" {
+		if authURL, err = parseOIDCURL(*oidcURL, baseURL); err != nil {
+			return err
+		}
 	}
 
 	opts := clienttls.Options{
@@ -175,7 +189,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 		app:      a,
 		opts:     opts,
 		proxyURL: proxyURL,
-		baseURL:  baseURL.String(),
+		baseURL:  authURL,
 		clientID: *clientID,
 		scopes:   splitCommaList(*scopes),
 		showQR:   *showQR,
@@ -249,6 +263,25 @@ func parseWebSocketURL(raw string) (wsURL, baseURL *url.URL, err error) {
 		return nil, nil, fmt.Errorf("invalid URL %q: wss is required (ws is only allowed for localhost)", raw)
 	}
 	return u, base, nil
+}
+
+// parseOIDCURL checks the -oidc-url value. It must be on the same host as
+// the WebSocket endpoint, which receives the access token.
+func parseOIDCURL(raw string, wsBaseURL *url.URL) (string, error) {
+	if err := deviceauth.ValidateURL(raw); err != nil {
+		return "", fmt.Errorf("-oidc-url: %w", err)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("-oidc-url: %w", err)
+	}
+	if u.Scheme != wsBaseURL.Scheme || !strings.EqualFold(u.Host, wsBaseURL.Host) {
+		return "", fmt.Errorf("-oidc-url %q must be on the same host as the WebSocket URL (%s)", raw, wsBaseURL)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("-oidc-url %q must not have user info, a query, or a fragment", raw)
+	}
+	return strings.TrimRight(u.String(), "/"), nil
 }
 
 func splitCommaList(s string) []string {

@@ -297,7 +297,7 @@ When `localOIDCServer` is configured, `tlsproxy` exposes the following endpoints
 The paths can be prefixed using the `pathPrefix` field.
 
 *   `pathPrefix`: (Optional) String. A prefix for the OIDC endpoints.
-*   `tokenLifetime`: (Optional) Duration. The lifetime of the OIDC tokens. Defaults to 10 minutes.
+*   `tokenLifetime`: (Optional) Duration. The lifetime of the OIDC tokens. Defaults to 1 hour.
 *   `clients`: (Required) List of `LocalOIDCClient` objects. Defines the OIDC clients that are allowed to connect.
 *   `rewriteRules`: (Optional) List of `LocalOIDCRewriteRule` objects. Defines rules to rewrite claims in the ID token.
 *   `scopes`: (Optional) List of strings. A list of scopes that may be requested by clients.
@@ -523,7 +523,7 @@ Defines WebSocket endpoints:
 
 *   `endpoint`: String. WebSocket endpoint URL.
 *   `address`: String. Backend address for WebSocket connections.
-*   `scopes`: (Optional) List of strings. Replaces the scopes of the backend's SSO rule for this endpoint: access tokens must have at least one of them. When set, users must be authenticated even if no SSO rule applies to the endpoint. Scopes only apply when the backend that serves the endpoint has SSO; without SSO, the endpoint is open to all clients.
+*   `scopes`: (Optional) List of strings. Replaces the scopes of the backend's SSO rule for this endpoint: access tokens must have at least one of them. When set, users must be authenticated even if no SSO rule applies to the endpoint. It can only be set when the backend that serves the endpoint has SSO, and it must not be an empty list.
 
 The [`wssclient`](./cmd/wssclient#readme) CLI tool tunnels its stdin and stdout through a WebSocket endpoint, e.g. as an
 SSH `ProxyCommand`. It can get an access token for the endpoint with OAuth 2.0 Device Authorization.

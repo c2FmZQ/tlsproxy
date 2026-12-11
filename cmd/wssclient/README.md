@@ -45,7 +45,8 @@ backends:
 ```
 
 The access token is only valid on the host where it was issued, so the
-WebSocket endpoint must be on the same host as the local OIDC server. Use a
+WebSocket endpoint must be on the same host as the local OIDC server. If the
+local OIDC server has a `pathPrefix`, use `-oidc-url`. Use a
 scope that is only for this endpoint: see [Choosing scopes](#choosing-scopes).
 
 To connect to the built-in SSH jump host of
@@ -130,6 +131,7 @@ Flags:
 
 * `-client-id=<id>`: The OAuth2 client ID. When set, an access token is obtained with Device Authorization.
 * `-scopes=<list>`: Comma-separated OAuth2 scopes to request. They must include one of the endpoint's `scopes`. See [Choosing scopes](#choosing-scopes).
+* `-oidc-url=<url>`: The base URL of the OIDC server, when it isn't the root of the WebSocket URL's host, e.g. `https://ssh.example.com/oidc` for a local OIDC server with `pathPrefix: /oidc`. It must be on the same host as the WebSocket URL.
 * `-cache-token`: Cache the access token on disk until it expires, so that later connections don't need a browser (defaults to `false`). See [Token lifetime and caching](#token-lifetime-and-caching).
 * `-qr=true|false`: Display a QR code of the verification URL (defaults to `true`).
 * `-browser=<cmd>`: Command to open the verification URL (defaults to `$BROWSER`; supports whitespace-separated arguments, `%s` URL substitution, and path-list-separated fallbacks; set to `""` or `none` to disable).

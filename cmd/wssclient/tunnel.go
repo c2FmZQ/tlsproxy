@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -57,17 +58,30 @@ const (
 type handshakeError struct {
 	status     int
 	statusText string
+	location   string
 }
 
 func (e *handshakeError) Error() string {
+	if e.location != "" {
+		return "websocket handshake failed: " + e.statusText + " (redirected to " + e.location + ")"
+	}
 	return "websocket handshake failed: " + e.statusText
 }
 
 // isAuthFailure reports whether the server rejected the request because of
 // missing or insufficient credentials. tlsproxy answers 403, or redirects
-// to its login page.
+// to its login page. Other redirects, e.g. to clean up the path, happen
+// after authentication.
 func (e *handshakeError) isAuthFailure() bool {
-	return e.status == http.StatusUnauthorized || e.status == http.StatusForbidden || (e.status >= 300 && e.status < 400)
+	switch {
+	case e.status == http.StatusUnauthorized || e.status == http.StatusForbidden:
+		return true
+	case e.status >= 300 && e.status < 400:
+		u, err := url.Parse(e.location)
+		return err == nil && strings.HasPrefix(u.Path, "/.sso/")
+	default:
+		return false
+	}
 }
 
 type dialer struct {
@@ -118,7 +132,11 @@ func (d *dialer) dial(ctx context.Context, wsURL *url.URL, token string) (*webso
 	}
 	conn, resp, err := wd.DialContext(ctx, wsURL.String(), header)
 	if errors.Is(err, websocket.ErrBadHandshake) && resp != nil {
-		return nil, &handshakeError{status: resp.StatusCode, statusText: resp.Status}
+		he := &handshakeError{status: resp.StatusCode, statusText: resp.Status}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			he.location = resp.Header.Get("Location")
+		}
+		return nil, he
 	}
 	if err != nil {
 		return nil, err
@@ -183,7 +201,11 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {
+				err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+				// A timeout only means that a large data
+				// message is being sent: skip this ping.
+				var ne net.Error
+				if err != nil && !(errors.As(err, &ne) && ne.Timeout()) {
 					return
 				}
 			}
@@ -192,6 +214,11 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 
 	// stdin -> server. This goroutine isn't waited for: reading stdin
 	// can't be interrupted, and the program exits when tunnel returns.
+	//
+	// A write error doesn't end the session: when the server closes the
+	// connection while data is being sent, writes fail before the reader
+	// sees the close. The reader decides how the session ended. If the
+	// connection is broken, reads fail too, or time out.
 	writeErr := make(chan error, 1)
 	go func() {
 		buf := make([]byte, bufferSize)
@@ -199,8 +226,9 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 			n, err := stdin.Read(buf)
 			if n > 0 {
 				if err := conn.WriteMessage(websocket.BinaryMessage, buf[:n]); err != nil {
-					writeErr <- err
-					cancel()
+					if !errors.Is(err, websocket.ErrCloseSent) {
+						writeErr <- err
+					}
 					return
 				}
 			}
@@ -214,11 +242,6 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 	for {
 		messageType, r, err := conn.NextReader()
 		if err != nil {
-			select {
-			case err := <-writeErr:
-				return err
-			default:
-			}
 			// CloseAbnormalClosure means that the server closed the
 			// TCP connection without a close message, which is how
 			// tlsproxy ends the session when its backend closes the
@@ -226,6 +249,12 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 			// connection. Timeouts and resets are other errors.
 			if ctx.Err() != nil || websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				return nil
+			}
+			// A write error, if any, is the more likely cause.
+			select {
+			case err := <-writeErr:
+				return err
+			default:
 			}
 			return err
 		}

@@ -75,11 +75,18 @@ func newMockServer(t *testing.T) *mockServer {
 	t.Helper()
 	m := &mockServer{validTokens: make(map[string]bool)}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+	discovery := func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(deviceauth.OpenIDConfiguration{
 			DeviceAuthorizationEndpoint: m.server.URL + "/device/authorization",
 			TokenEndpoint:               m.server.URL + "/token",
 		})
+	}
+	mux.HandleFunc("/.well-known/openid-configuration", discovery)
+	// Like a local OIDC server with pathPrefix: /prefix
+	mux.HandleFunc("/prefix/.well-known/openid-configuration", discovery)
+	// tlsproxy redirects to clean up paths, after authentication.
+	mux.HandleFunc("/moved", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/auth", http.StatusMovedPermanently)
 	})
 	mux.HandleFunc("/device/authorization", func(w http.ResponseWriter, r *http.Request) {
 		m.authCalls.Add(1)
@@ -105,6 +112,10 @@ func newMockServer(t *testing.T) *mockServer {
 		ok := !m.rejectAll && m.validTokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
 		m.mu.Unlock()
 		if !ok {
+			if r.URL.Query().Has("login-redirect") {
+				http.Redirect(w, r, "/.sso/login?redirect=x", http.StatusFound)
+				return
+			}
 			http.Error(w, "authentication required", http.StatusForbidden)
 			return
 		}
@@ -396,6 +407,11 @@ func TestArgs(t *testing.T) {
 		{args: nil, wantErr: "exactly one WebSocket URL"},
 		{args: []string{"wss://a/", "wss://b/"}, wantErr: "exactly one WebSocket URL"},
 		{args: []string{"-scopes=x", "wss://example.com/ws"}, wantErr: "-scopes requires -client-id"},
+		{args: []string{"-cache-token", "wss://example.com/ws"}, wantErr: "-cache-token requires -client-id"},
+		{args: []string{"-oidc-url=https://example.com/p", "wss://example.com/ws"}, wantErr: "-oidc-url requires -client-id"},
+		{args: []string{"-client-id=c", "-oidc-url=https://other.example.com/p", "wss://example.com/ws"}, wantErr: "same host"},
+		{args: []string{"-client-id=c", "-oidc-url=http://example.com/p", "wss://example.com/ws"}, wantErr: "https is required"},
+		{args: []string{"-client-id=c", "-oidc-url=https://example.com/p?x=1", "wss://example.com/ws"}, wantErr: "query"},
 		{args: []string{"-key=k", "wss://example.com/ws"}, wantErr: "both -key and -cert"},
 		{args: []string{"https://example.com/ws"}, wantErr: "scheme must be wss"},
 		{args: []string{"ws://example.com/ws"}, wantErr: "wss is required"},
@@ -547,6 +563,128 @@ func TestWarnAboutSSHScope(t *testing.T) {
 		}
 		if got := strings.Contains(r.stderr.String(), `Warning: -scopes includes "ssh"`); got != tc.warn {
 			t.Errorf("run(%v) warning = %v, want %v\nstderr: %s", tc.args, got, tc.warn, r.stderr.String())
+		}
+	}
+}
+
+func TestOIDCURL(t *testing.T) {
+	m := newMockServer(t)
+	r := m.run(t, t.TempDir(), "-client-id=cid", "-qr=false", "-oidc-url="+m.server.URL+"/prefix/", m.wsURL("/auth"))
+	if r.err != nil {
+		t.Fatalf("run: %v\nstderr: %s", r.err, r.stderr.String())
+	}
+	if got, want := r.stdout.String(), "HELLO"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got := m.authCalls.Load(); got != 1 {
+		t.Errorf("device authorizations = %d, want 1", got)
+	}
+}
+
+func TestIsAuthFailure(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		location string
+		want     bool
+	}{
+		{http.StatusUnauthorized, "", true},
+		{http.StatusForbidden, "", true},
+		{http.StatusFound, "/.sso/login?redirect=x", true},
+		{http.StatusFound, "https://ssh.example.com/.sso/login?redirect=x", true},
+		{http.StatusMovedPermanently, "/ws", false},
+		{http.StatusFound, "", false},
+		{http.StatusNotFound, "", false},
+		{http.StatusInternalServerError, "", false},
+	} {
+		he := &handshakeError{status: tc.status, location: tc.location}
+		if got := he.isAuthFailure(); got != tc.want {
+			t.Errorf("isAuthFailure(%d, %q) = %v, want %v", tc.status, tc.location, got, tc.want)
+		}
+	}
+}
+
+func TestRedirects(t *testing.T) {
+	m := newMockServer(t)
+	cacheDir := t.TempDir()
+	if r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", "-cache-token", m.wsURL("/auth")); r.err != nil {
+		t.Fatalf("run: %v", r.err)
+	}
+
+	// A redirect that isn't to the login page isn't an auth failure:
+	// the cached token is kept.
+	r := m.run(t, cacheDir, "-client-id=cid", "-qr=false", "-cache-token", m.wsURL("/moved"))
+	if r.err == nil || !strings.Contains(r.err.Error(), "redirected to /auth") || strings.Contains(r.err.Error(), "-scopes") {
+		t.Errorf("run(/moved) = %v, want redirect error without -scopes hint", r.err)
+	}
+	if got := m.authCalls.Load(); got != 1 {
+		t.Errorf("device authorizations = %d, want 1", got)
+	}
+	if files, _ := filepath.Glob(filepath.Join(cacheDir, "wssclient", "*.token")); len(files) != 1 {
+		t.Errorf("cached tokens = %v, want 1", files)
+	}
+
+	// A redirect to the login page is an auth failure: the rejected
+	// cached token is replaced.
+	m.revokeAll()
+	r = m.run(t, cacheDir, "-client-id=cid", "-qr=false", "-cache-token", m.wsURL("/auth?login-redirect"))
+	if r.err != nil {
+		t.Errorf("run(login-redirect): %v", r.err)
+	}
+	if got := m.authCalls.Load(); got != 2 {
+		t.Errorf("device authorizations = %d, want 2", got)
+	}
+}
+
+// endlessReader is like stdin with data that keeps coming.
+type endlessReader struct{}
+
+func (endlessReader) Read(b []byte) (int, error) {
+	time.Sleep(50 * time.Microsecond)
+	for i := range b {
+		b[i] = 'x'
+	}
+	return len(b), nil
+}
+
+// When the server closes the connection while data is being sent, the
+// failed writes aren't errors.
+func TestTunnelServerClosesWhileSending(t *testing.T) {
+	for range 50 {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			for range 3 {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+			conn.WriteMessage(websocket.BinaryMessage, []byte("bye"))
+			conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+			// Drain until the client's close reply.
+			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}))
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var out bytes.Buffer
+		err = tunnel(ctx, conn, endlessReader{}, &out)
+		cancel()
+		srv.Close()
+		if err != nil {
+			t.Fatalf("tunnel = %v, want nil", err)
+		}
+		if out.String() != "bye" {
+			t.Fatalf("stdout = %q, want %q", out.String(), "bye")
 		}
 	}
 }

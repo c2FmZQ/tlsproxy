@@ -302,8 +302,8 @@ type WebSocketConfig struct {
 	// endpoint: access tokens must have at least one of them. When
 	// Scopes is set, users must be authenticated even if no SSO rule
 	// applies to the endpoint. See SSORule.Scopes.
-	// Scopes only applies when the backend that serves the endpoint has
-	// SSO. Without SSO, the endpoint is open to all clients.
+	// Scopes can only be set when the backend that serves the endpoint
+	// has SSO, and it must not be an empty list.
 	Scopes Strings `yaml:"scopes,flow,omitempty"`
 }
 
@@ -970,7 +970,7 @@ type LocalOIDCServer struct {
 	// generally fine to leave it empty.
 	PathPrefix string `yaml:"pathPrefix,omitempty"`
 	// TokenLifetime specifies how long the tokens are valid. If the value
-	// is not set, the default is 10 minutes.
+	// is not set, the default is 1 hour.
 	TokenLifetime time.Duration `yaml:"tokenLifetime,omitempty"`
 	// Clients is the list of all authorized clients and their
 	// configurations.
@@ -1362,6 +1362,26 @@ func (cfg *Config) Check() error {
 			if be := serverNames[host]; be == nil {
 				return fmt.Errorf("sshCertificateAuthorities[%d].CertificateEndpoint %q: backend not found", i, p.CertificateEndpoint)
 			}
+		}
+	}
+
+	for i, ws := range cfg.WebSockets {
+		host, _, _, err := hostAndPath(ws.Endpoint)
+		if err != nil {
+			return fmt.Errorf("webSockets[%d].Endpoint %q: %v", i, ws.Endpoint, err)
+		}
+		be := serverNames[host]
+		if be == nil {
+			return fmt.Errorf("webSockets[%d].Endpoint %q: backend not found", i, ws.Endpoint)
+		}
+		// Scopes that can't be enforced would give a false sense of
+		// security: an empty list removes the scope restrictions, and
+		// scopes are ignored without SSO.
+		if ws.Scopes != nil && len(ws.Scopes) == 0 {
+			return fmt.Errorf("webSockets[%d].Scopes: must not be empty; omit it to use the scopes of the backend's SSO rules", i)
+		}
+		if len(ws.Scopes) > 0 && be.SSO == nil {
+			return fmt.Errorf("webSockets[%d].Scopes: the backend for %q doesn't have SSO, so the scopes can't be enforced", i, host)
 		}
 	}
 
