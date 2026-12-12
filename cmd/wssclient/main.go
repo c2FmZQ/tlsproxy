@@ -167,6 +167,10 @@ func (a *app) run(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("proxy: %w", err)
 	}
+	// Fail before device authorization.
+	if proxyURL != nil && !protos.h2 && !protos.http1 {
+		return errH3WithProxy
+	}
 	d := &dialer{opts: opts, protocols: protos, proxy: proxyURL, rootCAs: a.rootCAs}
 	defer d.close()
 

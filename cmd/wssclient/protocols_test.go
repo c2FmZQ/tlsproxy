@@ -31,9 +31,11 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/c2FmZQ/websocket"
 	// Before Go 1.28, the HTTP/2 server only enables Extended CONNECT
@@ -93,19 +95,6 @@ func TestProtocols(t *testing.T) {
 	if h2OK {
 		defaultProto = 2
 	}
-	notAllowed := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	})
-	// Like a server that doesn't accept WebSockets over HTTP/2. It needs
-	// the mock server's handler for HTTP/1.1.
-	var m *mockServer
-	connectNotAllowed := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodConnect {
-			notAllowed(w, r)
-			return
-		}
-		m.echo(w, r)
-	})
 
 	for _, tc := range []struct {
 		name      string
@@ -117,21 +106,21 @@ func TestProtocols(t *testing.T) {
 	}{
 		{name: "default, HTTP/1.1 server", wantProto: 1},
 		{name: "default, HTTP/2 server", server: serverOptions{h2: true}, wantProto: defaultProto},
-		{name: "default, HTTP/2 405", server: serverOptions{h2: true, tcpHandler: connectNotAllowed}, wantProto: 1},
+		{name: "default, HTTP/2 405", server: serverOptions{h2: true, h2NotAllowed: true}, wantProto: 1},
 		{name: "h2, HTTP/2 server", server: serverOptions{h2: true}, protocols: "h2", wantProto: 2, needH2: true},
-		{name: "h2, HTTP/2 405", server: serverOptions{h2: true, tcpHandler: connectNotAllowed}, protocols: "h2", wantErr: "405", needH2: true},
+		{name: "h2, HTTP/2 405", server: serverOptions{h2: true, h2NotAllowed: true}, protocols: "h2", wantErr: "405", needH2: true},
 		{name: "h2, HTTP/1.1 server", protocols: "h2", wantErr: "no application protocol"},
 		{name: "http/1.1, HTTP/2 server", server: serverOptions{h2: true}, protocols: "http/1.1", wantProto: 1},
 		{name: "h3", server: serverOptions{h3: true}, protocols: "h3", wantProto: 3},
 		{name: "all, HTTP/3 server", server: serverOptions{h2: true, h3: true}, protocols: "h3,h2,http/1.1", wantProto: 3},
-		{name: "h3 and http/1.1, HTTP/3 405", server: serverOptions{h3: true, h3Handler: notAllowed}, protocols: "h3,http/1.1", wantProto: 1},
-		{name: "h3, HTTP/3 405", server: serverOptions{h3: true, h3Handler: notAllowed}, protocols: "h3", wantErr: "405"},
+		{name: "h3 and http/1.1, HTTP/3 405", server: serverOptions{h3: true, h3NotAllowed: true}, protocols: "h3,http/1.1", wantProto: 1},
+		{name: "h3, HTTP/3 405", server: serverOptions{h3: true, h3NotAllowed: true}, protocols: "h3", wantErr: "405"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.needH2 && !h2OK {
 				t.Skip("HTTP/2 Extended CONNECT client unavailable; on Go 1.27 run with -tags http2legacy")
 			}
-			m = newMockServerWith(t, tc.server)
+			m := newMockServerWith(t, tc.server)
 			var args []string
 			if tc.protocols != "" {
 				args = append(args, "-protocols="+tc.protocols)
@@ -166,18 +155,58 @@ func TestHTTP3Auth(t *testing.T) {
 	if got, want := r.stdout.String(), "HELLO"; got != want {
 		t.Errorf("stdout = %q, want %q", got, want)
 	}
-	if got := m.wsProto.Load(); got != 3 {
-		t.Errorf("Server got HTTP/%d, want HTTP/3", got)
+	if got, want := m.authRequestProtos(), []int{3}; !slices.Equal(got, want) {
+		t.Errorf("/auth requests = HTTP/%v, want HTTP/%v", got, want)
 	}
+}
 
-	// Without a token, the 403 is an authentication failure, without
-	// fallback.
-	r = m.run(t, t.TempDir(), "-protocols=h3,http/1.1", m.wsURL("/auth"))
-	if r.err == nil || !strings.Contains(r.err.Error(), "-client-id") {
-		t.Fatalf("run without token = %v, want an authentication hint", r.err)
+func TestAuthFailureDoesNotFallBack(t *testing.T) {
+	// A 403 over HTTP/3 or HTTP/2 is an authentication failure: wssclient
+	// doesn't try again with another protocol.
+	h2OK := h2ClientSupported(t)
+	for _, tc := range []struct {
+		name      string
+		server    serverOptions
+		protocols string
+		wantProto int
+		needH2    bool
+	}{
+		{name: "h3", server: serverOptions{h3: true}, protocols: "h3,http/1.1", wantProto: 3},
+		{name: "h2", server: serverOptions{h2: true}, protocols: "h2,http/1.1", wantProto: 2, needH2: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needH2 && !h2OK {
+				t.Skip("HTTP/2 Extended CONNECT client unavailable; on Go 1.27 run with -tags http2legacy")
+			}
+			m := newMockServerWith(t, tc.server)
+			r := m.run(t, t.TempDir(), "-protocols="+tc.protocols, m.wsURL("/auth"))
+			if r.err == nil || !strings.Contains(r.err.Error(), "-client-id") {
+				t.Fatalf("run without token = %v, want an authentication hint", r.err)
+			}
+			if got, want := m.authRequestProtos(), []int{tc.wantProto}; !slices.Equal(got, want) {
+				t.Errorf("/auth requests = HTTP/%v, want HTTP/%v", got, want)
+			}
+		})
 	}
-	if got := m.wsProto.Load(); got != 3 {
-		t.Errorf("Server got HTTP/%d, want HTTP/3", got)
+}
+
+func TestH2TimeoutDoesNotFallBack(t *testing.T) {
+	// When the server negotiates HTTP/2 and then doesn't answer, wssclient
+	// doesn't try again with HTTP/1.1, which would double the wait.
+	if !h2ClientSupported(t) {
+		t.Skip("HTTP/2 Extended CONNECT client unavailable; on Go 1.27 run with -tags http2legacy")
+	}
+	old := handshakeTimeout
+	handshakeTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { handshakeTimeout = old })
+
+	m := newMockServerWith(t, serverOptions{h2: true, h2Stall: true})
+	r := m.run(t, t.TempDir(), m.wsURL("/open"))
+	if !errors.Is(r.err, context.DeadlineExceeded) {
+		t.Fatalf("run = %v, want %v", r.err, context.DeadlineExceeded)
+	}
+	if got := m.wsCalls.Load(); got != 0 {
+		t.Errorf("WebSocket connections = %d, want 0", got)
 	}
 }
 
@@ -201,31 +230,64 @@ func TestHTTP3MTLS(t *testing.T) {
 }
 
 func TestProtocolsThroughProxy(t *testing.T) {
-	m := newMockServerWith(t, serverOptions{h3: true})
+	h2OK := h2ClientSupported(t)
 	var connects atomic.Int32
 	proxy := connectProxy(t, &connects)
 	proxyURL, _ := url.Parse(proxy.URL)
 
-	run := func(protocols string) (*testRun, error) {
+	run := func(m *mockServer, args ...string) (*testRun, error) {
 		var r testRun
 		a := m.newApp(t, t.TempDir(), "hello", &r)
 		a.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
-		return &r, a.run(context.Background(), []string{"-protocols=" + protocols, m.wsURL("/open")})
+		return &r, a.run(context.Background(), append(args, m.wsURL("/open")))
 	}
-	// HTTP/3 can't go through the proxy.
-	if _, err := run("h3"); err == nil || !strings.Contains(err.Error(), "proxy") {
-		t.Errorf("run -protocols=h3 through proxy = %v, want a proxy error", err)
-	}
-	// With another protocol, HTTP/3 is skipped.
-	r, err := run("h3,http/1.1")
-	if err != nil {
-		t.Fatalf("run -protocols=h3,http/1.1 through proxy: %v\nstderr: %s", err, r.stderr.String())
-	}
-	if got := m.wsProto.Load(); got != 1 {
-		t.Errorf("Server got HTTP/%d, want HTTP/1.1", got)
-	}
-	if got := connects.Load(); got != 1 {
-		t.Errorf("proxy CONNECTs = %d, want 1", got)
+
+	t.Run("h3 only", func(t *testing.T) {
+		// HTTP/3 can't go through the proxy. wssclient fails before
+		// device authorization.
+		m := newMockServerWith(t, serverOptions{h3: true})
+		if _, err := run(m, "-protocols=h3", "-client-id=cid", "-qr=false"); err == nil || !strings.Contains(err.Error(), "proxy") {
+			t.Errorf("run -protocols=h3 through proxy = %v, want a proxy error", err)
+		}
+		if got := m.authCalls.Load(); got != 0 {
+			t.Errorf("device authorizations = %d, want 0", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		server    serverOptions
+		protocols string
+		wantProto int32
+		needH2    bool
+	}{
+		// With another protocol, HTTP/3 is skipped.
+		{name: "h3 and http/1.1", server: serverOptions{h3: true}, protocols: "h3,http/1.1", wantProto: 1},
+		{name: "h2", server: serverOptions{h2: true}, protocols: "h2", wantProto: 2, needH2: true},
+		// The websocket package falls back to HTTP/1.1 on a new
+		// connection through the proxy.
+		{name: "h2 and http/1.1, HTTP/2 405", server: serverOptions{h2: true, h2NotAllowed: true}, protocols: "h2,http/1.1", wantProto: 1, needH2: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needH2 && !h2OK {
+				t.Skip("HTTP/2 Extended CONNECT client unavailable; on Go 1.27 run with -tags http2legacy")
+			}
+			m := newMockServerWith(t, tc.server)
+			connects.Store(0)
+			r, err := run(m, "-protocols="+tc.protocols)
+			if err != nil {
+				t.Fatalf("run through proxy: %v\nstderr: %s", err, r.stderr.String())
+			}
+			if got, want := r.stdout.String(), "HELLO"; got != want {
+				t.Errorf("stdout = %q, want %q", got, want)
+			}
+			if got := m.wsProto.Load(); got != tc.wantProto {
+				t.Errorf("Server got HTTP/%d, want HTTP/%d", got, tc.wantProto)
+			}
+			if got := connects.Load(); got < 1 {
+				t.Errorf("proxy CONNECTs = %d, want >= 1", got)
+			}
+		})
 	}
 }
 

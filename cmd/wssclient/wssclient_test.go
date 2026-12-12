@@ -78,6 +78,9 @@ type mockServer struct {
 
 	mu          sync.Mutex
 	validTokens map[string]bool
+	// authProtos are the HTTP major versions of the requests to /auth,
+	// including the rejected ones.
+	authProtos []int
 	// rejectAll makes the auth endpoint reject every token, like a
 	// token without the endpoint's scope.
 	rejectAll bool
@@ -105,9 +108,25 @@ type serverOptions struct {
 	h2 bool
 	// h3 also serves HTTP/3 on the same port.
 	h3 bool
-	// tcpHandler and h3Handler, if set, replace the handler for
-	// HTTP/1.1 and HTTP/2, or for HTTP/3.
-	tcpHandler, h3Handler http.Handler
+	// h2NotAllowed and h3NotAllowed make the server answer 405 to
+	// Extended CONNECT requests over HTTP/2 or HTTP/3, like a server
+	// that doesn't accept WebSockets over that protocol.
+	h2NotAllowed, h3NotAllowed bool
+	// h2Stall makes the server never answer Extended CONNECT requests
+	// over HTTP/2.
+	h2Stall bool
+}
+
+// connectNotAllowed answers 405 to CONNECT requests, and passes the other
+// requests to h.
+func connectNotAllowed(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 func newMockServerWith(t *testing.T, opts serverOptions) *mockServer {
@@ -148,6 +167,7 @@ func newMockServerWith(t *testing.T, opts serverOptions) *mockServer {
 	mux.HandleFunc("/open", m.echo)
 	mux.HandleFunc("/auth", func(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
+		m.authProtos = append(m.authProtos, r.ProtoMajor)
 		ok := !m.rejectAll && m.validTokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
 		m.mu.Unlock()
 		if !ok {
@@ -161,8 +181,17 @@ func newMockServerWith(t *testing.T, opts serverOptions) *mockServer {
 		m.echo(w, r)
 	})
 	m.server = httptest.NewUnstartedServer(mux)
-	if opts.tcpHandler != nil {
-		m.server.Config.Handler = opts.tcpHandler
+	if opts.h2NotAllowed {
+		m.server.Config.Handler = connectNotAllowed(mux)
+	}
+	if opts.h2Stall {
+		m.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodConnect {
+				<-r.Context().Done()
+				return
+			}
+			mux.ServeHTTP(w, r)
+		})
 	}
 	m.server.TLS = &tls.Config{}
 	if opts.configTLS != nil {
@@ -183,8 +212,8 @@ func newMockServerWith(t *testing.T, opts serverOptions) *mockServer {
 			TLSConfig: http3.ConfigureTLSConfig(m.server.TLS.Clone()),
 			Handler:   mux,
 		}
-		if opts.h3Handler != nil {
-			h3.Handler = opts.h3Handler
+		if opts.h3NotAllowed {
+			h3.Handler = connectNotAllowed(mux)
 		}
 		go h3.Serve(udpConn)
 		t.Cleanup(func() {
@@ -216,6 +245,14 @@ func (m *mockServer) echo(w http.ResponseWriter, r *http.Request) {
 
 func (m *mockServer) wsURL(path string) string {
 	return "wss" + strings.TrimPrefix(m.server.URL, "https") + path
+}
+
+// authRequestProtos returns the HTTP major versions of the requests to
+// /auth.
+func (m *mockServer) authRequestProtos() []int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.authProtos)
 }
 
 func (m *mockServer) revokeAll() {

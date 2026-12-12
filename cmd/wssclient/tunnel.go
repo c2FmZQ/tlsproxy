@@ -53,10 +53,11 @@ const (
 	// readTimeout is how long to wait for anything from the server,
 	// including pongs, before assuming that the connection is dead.
 	readTimeout = 60 * time.Second
-	// handshakeTimeout bounds the QUIC, TCP, TLS, and WebSocket
-	// handshakes of each attempt.
-	handshakeTimeout = 30 * time.Second
 )
+
+// handshakeTimeout bounds the QUIC, TCP, TLS, and WebSocket handshakes of
+// each attempt. A variable for tests.
+var handshakeTimeout = 30 * time.Second
 
 // controlWriteTimeout bounds writing a ping or pong. When it expires while
 // the frame is being written, i.e. the network hasn't taken any data for
@@ -94,6 +95,10 @@ func (e *handshakeError) isAuthFailure() bool {
 	}
 }
 
+// errH3WithProxy is returned when h3 is the only protocol, and a proxy is
+// used.
+var errH3WithProxy = errors.New("h3 can't be used through an HTTP proxy: add h2 or http/1.1 to -protocols")
+
 type dialer struct {
 	opts      clienttls.Options
 	protocols protocols
@@ -119,17 +124,22 @@ func (d *dialer) close() {
 // With both h2 and http/1.1, the server chooses with ALPN. When the server
 // negotiates HTTP/2 but doesn't support WebSockets over HTTP/2, or this
 // binary can't use HTTP/2 Extended CONNECT, dial tries again with HTTP/1.1.
+// It doesn't after a timeout: a server that stalls over HTTP/2 is unlikely
+// to answer over HTTP/1.1, and each attempt can take handshakeTimeout.
 func (d *dialer) dial(ctx context.Context, wsURL *url.URL, token string) (*websocket.Conn, error) {
 	conn, negotiatedH2, err := d.dialProtocols(ctx, wsURL, token, d.protocols)
 	if err == nil || !d.protocols.h2 || !d.protocols.http1 || ctx.Err() != nil {
 		return conn, err
 	}
 	var he *handshakeError
+	var ne net.Error
 	switch {
 	case errors.Is(err, websocket.ErrHTTP2ExtendedConnectUnavailable):
 		// Don't try HTTP/2 again.
 		d.protocols.h2 = false
 	case !negotiatedH2:
+		return nil, err
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
 		return nil, err
 	case errors.As(err, &he) && he.status != http.StatusMethodNotAllowed:
 		// The server answered over HTTP/2, e.g. to require
@@ -166,7 +176,7 @@ func (d *dialer) dialProtocols(ctx context.Context, wsURL *url.URL, token string
 			return nil, false, clienttls.ErrECHWithProxy
 		}
 		if !protos.h2 && !protos.http1 {
-			return nil, false, errors.New("h3 can't be used through an HTTP proxy: add h2 or http/1.1 to -protocols")
+			return nil, false, errH3WithProxy
 		}
 		// The dialer does the TLS handshake with the server through
 		// the proxy's CONNECT tunnel, and sets the ALPN protocols.
