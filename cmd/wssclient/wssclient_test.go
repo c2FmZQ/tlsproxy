@@ -377,13 +377,18 @@ func connectProxy(t *testing.T, connects *atomic.Int32) *httptest.Server {
 			return
 		}
 		defer backend.Close()
-		w.WriteHeader(http.StatusOK)
-		client, _, err := http.NewResponseController(w).Hijack()
+		// Hijack before answering, and read from the hijacked buffer: the
+		// server's background read may already have consumed the start
+		// of the client's TLS handshake.
+		client, brw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			return
 		}
 		defer client.Close()
-		go io.Copy(backend, client)
+		if _, err := io.WriteString(client, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+			return
+		}
+		go io.Copy(backend, brw)
 		io.Copy(client, backend)
 	}))
 	t.Cleanup(srv.Close)
