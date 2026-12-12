@@ -45,6 +45,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/c2FmZQ/ech"
+
 	"github.com/c2FmZQ/tlsproxy/cmd/internal/clienttls"
 	"github.com/c2FmZQ/tlsproxy/cmd/internal/deviceauth"
 )
@@ -61,9 +63,8 @@ type app struct {
 	cacheDir    func() (string, error)
 	proxy       func(*http.Request) (*url.URL, error)
 	openBrowser func(browser, verifyURL string) error
-	// For tests.
-	newHTTPClient func() (*http.Client, error)
-	rootCAs       func(*tls.Config)
+	// For tests: changes the TLS configs, e.g. to trust a test CA.
+	rootCAs func(*tls.Config)
 }
 
 func defaultApp() *app {
@@ -316,16 +317,21 @@ func (a *authenticator) token(ctx context.Context) (string, bool, error) {
 
 	var client *http.Client
 	var err error
-	switch {
-	case a.newHTTPClient != nil:
-		client, err = a.newHTTPClient()
-	case a.proxyURL != nil:
+	if a.proxyURL != nil {
 		client, err = a.opts.ProxyHTTPClient(http.ProxyURL(a.proxyURL))
-	default:
+	} else {
 		client, err = a.opts.HTTPClient()
 	}
 	if err != nil {
 		return "", false, err
+	}
+	if a.rootCAs != nil {
+		switch t := client.Transport.(type) {
+		case *ech.Transport:
+			a.rootCAs(t.TLSConfig)
+		case *http.Transport:
+			a.rootCAs(t.TLSClientConfig)
+		}
 	}
 
 	discoverCtx, cancel := context.WithTimeout(ctx, 30*time.Second)

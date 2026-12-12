@@ -26,12 +26,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -72,6 +78,13 @@ type mockServer struct {
 }
 
 func newMockServer(t *testing.T) *mockServer {
+	t.Helper()
+	return newMockServerTLS(t, nil)
+}
+
+// newMockServerTLS is like newMockServer, and calls configTLS to change the
+// server's TLS config, e.g. to require client certificates.
+func newMockServerTLS(t *testing.T, configTLS func(*tls.Config)) *mockServer {
 	t.Helper()
 	m := &mockServer{validTokens: make(map[string]bool)}
 	mux := http.NewServeMux()
@@ -121,7 +134,12 @@ func newMockServer(t *testing.T) *mockServer {
 		}
 		m.echo(w, r)
 	})
-	m.server = httptest.NewTLSServer(mux)
+	m.server = httptest.NewUnstartedServer(mux)
+	m.server.TLS = &tls.Config{}
+	if configTLS != nil {
+		configTLS(m.server.TLS)
+	}
+	m.server.StartTLS()
 	t.Cleanup(m.server.Close)
 	return m
 }
@@ -174,8 +192,7 @@ func (m *mockServer) newApp(t *testing.T, cacheDir string, stdin string, run *te
 			t.Error("unexpected browser launch")
 			return nil
 		},
-		newHTTPClient: func() (*http.Client, error) { return m.server.Client(), nil },
-		rootCAs:       func(tc *tls.Config) { tc.RootCAs = pool },
+		rootCAs: func(tc *tls.Config) { tc.RootCAs = pool },
 	}
 }
 
@@ -388,6 +405,22 @@ func TestThroughProxy(t *testing.T) {
 	}
 	if got := connects.Load(); got != 1 {
 		t.Errorf("proxy CONNECTs = %d, want 1", got)
+	}
+
+	// Device authorization through the proxy too.
+	connects.Store(0)
+	r = testRun{}
+	a = m.newApp(t, t.TempDir(), "hello", &r)
+	a.proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	if err := a.run(context.Background(), []string{"-client-id=cid", "-qr=false", m.wsURL("/auth")}); err != nil {
+		t.Fatalf("run with -client-id: %v\nstderr: %s", err, r.stderr.String())
+	}
+	if got, want := r.stdout.String(), "HELLO"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	// At least one for the OIDC requests, and one for the WebSocket.
+	if got := connects.Load(); got < 2 {
+		t.Errorf("proxy CONNECTs = %d, want >= 2", got)
 	}
 
 	// ECH can't be negotiated through the proxy.
@@ -686,5 +719,108 @@ func TestTunnelServerClosesWhileSending(t *testing.T) {
 		if out.String() != "bye" {
 			t.Fatalf("stdout = %q, want %q", out.String(), "bye")
 		}
+	}
+}
+
+// writeClientCert creates a CA, and a client certificate signed by it. It
+// returns the CA's pool, and the certificate and key files.
+func writeClientCert(t *testing.T) (*x509.CertPool, string, string) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test client CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, key.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "client.pem")
+	keyFile := filepath.Join(dir, "client.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	return pool, certFile, keyFile
+}
+
+func TestMTLS(t *testing.T) {
+	clientCAs, certFile, keyFile := writeClientCert(t)
+	m := newMockServerTLS(t, func(tc *tls.Config) {
+		tc.ClientAuth = tls.RequireAndVerifyClientCert
+		tc.ClientCAs = clientCAs
+	})
+
+	// mTLS only.
+	r := m.run(t, t.TempDir(), "-cert="+certFile, "-key="+keyFile, m.wsURL("/open"))
+	if r.err != nil {
+		t.Fatalf("run with client certificate: %v\nstderr: %s", r.err, r.stderr.String())
+	}
+	if got, want := r.stdout.String(), "HELLO"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+
+	// mTLS and SSO: the OIDC requests use the client certificate too.
+	r = m.run(t, t.TempDir(), "-cert="+certFile, "-key="+keyFile, "-client-id=cid", "-qr=false", m.wsURL("/auth"))
+	if r.err != nil {
+		t.Fatalf("run with client certificate and -client-id: %v\nstderr: %s", r.err, r.stderr.String())
+	}
+	if got, want := r.stdout.String(), "HELLO"; got != want {
+		t.Errorf("stdout = %q, want %q", got, want)
+	}
+	if got := m.authCalls.Load(); got != 1 {
+		t.Errorf("device authorizations = %d, want 1", got)
+	}
+
+	// Without the client certificate.
+	for _, args := range [][]string{
+		{m.wsURL("/open")},
+		{"-client-id=cid", "-qr=false", m.wsURL("/auth")},
+	} {
+		r = m.run(t, t.TempDir(), args...)
+		t.Logf("run(%v) without client certificate: %v", args, r.err)
+		if r.err == nil || !strings.Contains(r.err.Error(), "certificate") {
+			t.Errorf("run(%v) without client certificate = %v, want certificate error", args, r.err)
+		}
+	}
+	if got := m.wsCalls.Load(); got != 2 {
+		t.Errorf("WebSocket connections = %d, want 2", got)
 	}
 }
