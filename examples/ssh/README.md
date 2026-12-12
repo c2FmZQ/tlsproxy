@@ -5,6 +5,7 @@ TLSPROXY can facilitate remote access with SSH in a variety of ways.
 * It can proxy SSH connections over TLS. See [tlsclient](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/tlsclient#readme).
 * It can proxy the [sshterm](https://github.com/c2FmZQ/sshterm#readme) web application and built-in jump host via `sshterm-server`.
 * It can issue SSH Certificates with SSO credentials, via the web UI or the [ssh-cert](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/ssh-cert#readme) CLI tool.
+* It can proxy SSH connections over WebSockets, with SSO authentication. See [wssclient](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/wssclient#readme).
 
 ## SSH Certificate Authority
 
@@ -186,3 +187,124 @@ ssh-keygen -t ed25519 -N "" -f data/sshterm/host_key
 ```
 
 Once running, open `https://ssh.example.com/` in your browser and connect directly to any permitted host (e.g. `ssh user@host1.example.com`); `sshterm` will automatically tunnel through the built-in `ssh.example.com-wss` jump host using the certificate issued by `tlsproxy`.
+
+### 5. Command-line `ssh` through the jump host (`wssclient`)
+
+With [`wssclient`](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/wssclient#readme), the regular `ssh` command can
+also use the built-in jump host, through its WebSocket endpoint `/_ws/sshterm-server`. In the configuration below,
+`wssclient` gets an access token for the WebSocket endpoint, and
+[`ssh-cert`](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/ssh-cert#readme) gets the SSH certificate that
+authenticates the user with the jump host and the target hosts. SSO on the WebSocket endpoint is optional: see
+[Without SSO on the WebSocket endpoint](#without-sso-on-the-websocket-endpoint).
+
+`tlsproxy` forwards `wssclient`'s access token to `sshterm-server`, and with `-cache-token`, `wssclient` stores it on
+disk. The token must not have the `ssh` scope, which the `/cert` endpoint accepts: a stolen token would then be enough
+to get new SSH certificates, i.e. SSH access. Give the WebSocket endpoint
+its own scope instead, and use separate clients for `ssh-cert` and `wssclient`:
+
+```yaml
+backends:
+- serverNames:
+  - ssh.example.com
+  mode: http
+  addresses:
+  - sshterm-server:8080
+  sso:
+    provider: sso-provider # definition omitted for this example
+    rules:
+    # Access tokens need the sshterm-wss scope for the WebSocket endpoints.
+    # Browser sessions have no scopes, so the web app isn't affected.
+    - paths:
+      - /_ws/
+      scopes:
+      - sshterm-wss
+      acl:
+      - alice@example.com
+      - bob@example.com
+    - exceptions:
+      - /ssh.webmanifest
+      - /ssh.png
+      acl:
+      - alice@example.com
+      - bob@example.com
+    localOIDCServer:
+      # Limits how long a stolen access token can be used.
+      tokenLifetime: 5m
+      scopes:
+      - ssh         # Only for ssh-cert.
+      - sshterm-wss # Only for wssclient.
+      clients:
+      - id: ssh-cert
+      - id: wssclient
+```
+
+The `/cert` endpoint only accepts access tokens with the `ssh` scope, and the WebSocket endpoints only accept access
+tokens with the `sshterm-wss` scope, so neither token can be used in place of the other. The other rule has no
+`scopes`, so access tokens would need the `sso` scope there. `sso` isn't in the local OIDC server's `scopes`, so no
+access token can be used on the rest of the backend: it is only available to browser sessions.
+
+By default, `wssclient` doesn't store the access token, and each connection needs a browser authorization, which is
+fine for a single interactive session. If you add `-cache-token` to the `ProxyCommand` below, later connections reuse
+the token until it expires; with `tokenLifetime: 5m`, that is only a few minutes. Connections that are already open stay
+open.
+
+Get a certificate with `ssh-cert config -base-url=https://ssh.example.com -client-id=ssh-cert ~/.ssh/id_ed25519.pub`
+and `ssh-cert`, then add this to `.ssh/config`:
+
+```
+Host ssh.example.com-wss
+  HostName ssh.example.com
+  HostKeyAlias ssh.example.com-wss
+  ProxyCommand /path/to/wssclient -client-id=wssclient -scopes=sshterm-wss wss://ssh.example.com/_ws/sshterm-server
+
+Host host1.example.com host2.example.com
+  ProxyJump ssh.example.com-wss
+```
+
+`HostKeyAlias` keeps the jump host's key (`data/sshterm/host_key.pub`) separate from any other SSH server reachable as
+`ssh.example.com`. Then run:
+
+```console
+ssh user@host1.example.com
+```
+
+#### Without SSO on the WebSocket endpoint
+
+The jump host authenticates users with their SSH keys or certificates (see `data/sshterm/authorized_keys`), so its
+WebSocket endpoint doesn't need SSO: it can be open to everyone, like an SSH server on the internet. `wssclient` then
+doesn't need an access token, so there is no token to store, forward, or steal. Exempt the endpoint from the SSO rule,
+and remove the `/_ws/` rule, the `sshterm-wss` scope, and the `wssclient` client:
+
+```yaml
+    rules:
+    - exceptions:
+      - /ssh.webmanifest
+      - /ssh.png
+      - /_ws/sshterm-server
+      acl:
+      - alice@example.com
+      - bob@example.com
+    localOIDCServer:
+      scopes:
+      - ssh
+      clients:
+      - id: ssh-cert
+```
+
+Then run `wssclient` without `-client-id` and `-scopes`:
+
+```
+Host ssh.example.com-wss
+  HostName ssh.example.com
+  HostKeyAlias ssh.example.com-wss
+  ProxyCommand /path/to/wssclient wss://ssh.example.com/_ws/sshterm-server
+```
+
+Exceptions are path prefixes, so `/_ws/sshterm-server` also exempts any other path that starts with it, e.g.
+`/_ws/sshterm-server2`: don't give other `sshterm-server` endpoints names that start with `sshterm-server`. The web app
+and the other WebSocket endpoints under `/_ws/` still require SSO.
+The `/cert` endpoint must stay behind SSO, since the SSH CA uses SSO to identify the user who gets the certificate.
+`ssh-cert` gets an access token with the `ssh` scope as before.
+
+`wssclient` can also authenticate with a TLS client certificate (`-cert` and `-key`) when the backend has
+`clientAuth`, with or without SSO. `clientAuth` applies to the whole backend, including the web app.

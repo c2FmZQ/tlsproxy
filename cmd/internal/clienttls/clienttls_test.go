@@ -34,10 +34,12 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -332,5 +334,23 @@ func TestVerifyOCSP(t *testing.T) {
 				t.Errorf("verifyOCSP() = %v, want error containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestProxyHTTPClient(t *testing.T) {
+	proxyURL, _ := url.Parse("http://proxy.example.com:3128")
+	client, err := Options{}.ProxyHTTPClient(http.ProxyURL(proxyURL))
+	if err != nil {
+		t.Fatalf("ProxyHTTPClient: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+	if got, err := client.Transport.(*http.Transport).Proxy(req); err != nil || got.String() != proxyURL.String() {
+		t.Errorf("Proxy = %v, %v, want %v", got, err, proxyURL)
+	}
+	if client.CheckRedirect == nil {
+		t.Error("CheckRedirect isn't set")
+	}
+	if _, err := (Options{ECHPublicName: "public.example.com"}).ProxyHTTPClient(http.ProxyURL(proxyURL)); !errors.Is(err, ErrECHWithProxy) {
+		t.Errorf("ProxyHTTPClient with ECH = %v, want %v", err, ErrECHWithProxy)
 	}
 }

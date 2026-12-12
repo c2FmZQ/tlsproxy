@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/c2FmZQ/ech"
@@ -122,6 +123,29 @@ func (o Options) HTTPClient() (*http.Client, error) {
 
 	return &http.Client{
 		Transport:     transport,
+		CheckRedirect: sameOriginRedirects,
+	}, nil
+}
+
+// ErrECHWithProxy is returned when ECH is required with an HTTP proxy.
+var ErrECHWithProxy = errors.New("ECH can't be used through an HTTP proxy")
+
+// ProxyHTTPClient is like HTTPClient, but it connects through the HTTP proxy
+// that proxy returns, e.g. http.ProxyFromEnvironment. It doesn't support ECH.
+func (o Options) ProxyHTTPClient(proxy func(*http.Request) (*url.URL, error)) (*http.Client, error) {
+	if o.RequireECH() {
+		return nil, ErrECHWithProxy
+	}
+	tc, err := o.TLSConfig()
+	if err != nil {
+		return nil, err
+	}
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:             proxy,
+			TLSClientConfig:   tc,
+			ForceAttemptHTTP2: true,
+		},
 		CheckRedirect: sameOriginRedirects,
 	}, nil
 }

@@ -256,7 +256,7 @@ The `SSORule` object allows for fine-grained control over SSO enforcement based 
 *   `exceptions`: (Optional) List of strings. A list of path prefixes that are exempt from this rule.
 *   `forceReAuth`: (Optional) Duration. A time duration after which the user must re-authenticate, even if their session is still valid.
 *   `acl`: (Optional) List of strings. A list of email addresses or domains (e.g., `bob@example.com`, `@example.com`) that are allowed access. If not provided, all authenticated users are allowed.
-*   `scopes`: (Optional) List of strings. A list of scopes that the user must have to be granted access.
+*   `scopes`: (Optional) List of strings. Access tokens, e.g. from the local OIDC server, must have at least one of these scopes. If empty, they must have the `sso` scope. Users authenticated with a browser session have no scopes and aren't restricted. Local endpoints with their own scopes, e.g. the SSH CA's certificate endpoint (`ssh`), use those instead.
 
 **Example:**
 
@@ -297,7 +297,7 @@ When `localOIDCServer` is configured, `tlsproxy` exposes the following endpoints
 The paths can be prefixed using the `pathPrefix` field.
 
 *   `pathPrefix`: (Optional) String. A prefix for the OIDC endpoints.
-*   `tokenLifetime`: (Optional) Duration. The lifetime of the OIDC tokens. Defaults to 10 minutes.
+*   `tokenLifetime`: (Optional) Duration. The lifetime of the OIDC tokens. Defaults to 1 hour.
 *   `clients`: (Required) List of `LocalOIDCClient` objects. Defines the OIDC clients that are allowed to connect.
 *   `rewriteRules`: (Optional) List of `LocalOIDCRewriteRule` objects. Defines rules to rewrite claims in the ID token.
 *   `scopes`: (Optional) List of strings. A list of scopes that may be requested by clients.
@@ -523,7 +523,10 @@ Defines WebSocket endpoints:
 
 *   `endpoint`: String. WebSocket endpoint URL.
 *   `address`: String. Backend address for WebSocket connections.
-*   `scopes`: List of strings. Scopes for access control.
+*   `scopes`: (Optional) List of strings. Replaces the scopes of the backend's SSO rule for this endpoint: access tokens must have at least one of them. When set, users must be authenticated even if no SSO rule applies to the endpoint. It can only be set when the backend that serves the endpoint has SSO, and it must not be an empty list.
+
+The [`wssclient`](./cmd/wssclient#readme) CLI tool tunnels its stdin and stdout through a WebSocket endpoint, e.g. as an
+SSH `ProxyCommand`. It can get an access token for the endpoint with OAuth 2.0 Device Authorization.
 
 ### ECH Configuration (`ECH` Object)
 
