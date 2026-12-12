@@ -34,6 +34,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -183,13 +184,16 @@ func (a *app) run(ctx context.Context, args []string) error {
 	// sshScope is the scope that tlsproxy's SSH CA requires to issue
 	// certificates.
 	const sshScope = "ssh"
-	if cache != nil && slices.Contains(splitCommaList(*scopes), sshScope) {
-		fmt.Fprintf(a.stderr, "Warning: -scopes includes %q, which tlsproxy's SSH CA accepts to issue SSH certificates. The cached access token could be used to get SSH certificates. Use a scope that only the WebSocket endpoint accepts, or don't use -cache-token.\n", sshScope)
+	if slices.Contains(splitCommaList(*scopes), sshScope) {
+		var where string
+		if cache != nil {
+			where = " It is stored on disk with -cache-token."
+		}
+		fmt.Fprintf(a.stderr, "Warning: -scopes includes %q, which tlsproxy's SSH CA accepts to issue SSH certificates. Anyone who gets a copy of the access token could use it to get SSH certificates. tlsproxy forwards it to the WebSocket endpoint's backend, if any.%s Use a scope that only the WebSocket endpoint accepts.\n", sshScope, where)
 	}
 	auth := &authenticator{
 		app:      a,
 		opts:     opts,
-		proxyURL: proxyURL,
 		baseURL:  authURL,
 		clientID: *clientID,
 		scopes:   splitCommaList(*scopes),
@@ -257,6 +261,9 @@ func parseWebSocketURL(raw string) (wsURL, baseURL *url.URL, err error) {
 	if u.User != nil {
 		return nil, nil, fmt.Errorf("invalid URL %q: user info isn't allowed", raw)
 	}
+	if u.Hostname() == "" {
+		return nil, nil, fmt.Errorf("invalid URL %q: missing host", raw)
+	}
 	base := &url.URL{Scheme: scheme, Host: u.Host}
 	// Plain ws:// is only allowed on loopback addresses, like http://
 	// for the device authorization endpoints.
@@ -276,13 +283,26 @@ func parseOIDCURL(raw string, wsBaseURL *url.URL) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("-oidc-url: %w", err)
 	}
-	if u.Scheme != wsBaseURL.Scheme || !strings.EqualFold(u.Host, wsBaseURL.Host) {
+	if u.Scheme != wsBaseURL.Scheme || hostPort(u) != hostPort(wsBaseURL) {
 		return "", fmt.Errorf("-oidc-url %q must be on the same host as the WebSocket URL (%s)", raw, wsBaseURL)
 	}
 	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("-oidc-url %q must not have user info, a query, or a fragment", raw)
 	}
 	return strings.TrimRight(u.String(), "/"), nil
+}
+
+// hostPort returns u's host and port, in lowercase and with the scheme's
+// default port when u has none.
+func hostPort(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = "443"
+		if u.Scheme == "http" {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
 }
 
 func splitCommaList(s string) []string {
@@ -300,7 +320,6 @@ func splitCommaList(s string) []string {
 type authenticator struct {
 	*app
 	opts     clienttls.Options
-	proxyURL *url.URL
 	baseURL  string
 	clientID string
 	scopes   []string
@@ -317,8 +336,19 @@ func (a *authenticator) token(ctx context.Context) (string, bool, error) {
 
 	var client *http.Client
 	var err error
-	if a.proxyURL != nil {
-		client, err = a.opts.ProxyHTTPClient(http.ProxyURL(a.proxyURL))
+	// Like the WebSocket connection, the OIDC requests use the proxy,
+	// if any, that the environment selects for each URL. Without a
+	// proxy, they can use ECH.
+	baseURL, err := url.Parse(a.baseURL)
+	if err != nil {
+		return "", false, err
+	}
+	proxyURL, err := a.proxy(&http.Request{Method: http.MethodGet, URL: baseURL, Host: baseURL.Host})
+	if err != nil {
+		return "", false, fmt.Errorf("proxy: %w", err)
+	}
+	if proxyURL != nil {
+		client, err = a.opts.ProxyHTTPClient(a.proxy)
 	} else {
 		client, err = a.opts.HTTPClient()
 	}

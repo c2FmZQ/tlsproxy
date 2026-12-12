@@ -35,6 +35,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -44,6 +45,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -445,6 +447,8 @@ func TestArgs(t *testing.T) {
 		{args: []string{"-client-id=c", "-oidc-url=https://other.example.com/p", "wss://example.com/ws"}, wantErr: "same host"},
 		{args: []string{"-client-id=c", "-oidc-url=http://example.com/p", "wss://example.com/ws"}, wantErr: "https is required"},
 		{args: []string{"-client-id=c", "-oidc-url=https://example.com/p?x=1", "wss://example.com/ws"}, wantErr: "query"},
+		{args: []string{"-client-id=c", "-oidc-url=https://example.com:8443/p", "wss://example.com/ws"}, wantErr: "same host"},
+		{args: []string{"wss:///ws"}, wantErr: "missing host"},
 		{args: []string{"-key=k", "wss://example.com/ws"}, wantErr: "both -key and -cert"},
 		{args: []string{"https://example.com/ws"}, wantErr: "scheme must be wss"},
 		{args: []string{"ws://example.com/ws"}, wantErr: "wss is required"},
@@ -576,18 +580,160 @@ func TestTunnelServerClosesWithoutCloseMessage(t *testing.T) {
 	}
 }
 
+func TestTunnelServerClosesWithoutStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.WriteMessage(websocket.BinaryMessage, []byte("bye"))
+		// A close message without a status code.
+		conn.WriteControl(websocket.CloseMessage, nil, time.Now().Add(time.Second))
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		conn.ReadMessage()
+	}))
+	defer srv.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := tunnel(context.Background(), conn, strings.NewReader(""), &out); err != nil {
+		t.Errorf("tunnel = %v, want nil", err)
+	}
+	if out.String() != "bye" {
+		t.Errorf("stdout = %q, want %q", out.String(), "bye")
+	}
+}
+
+// pipeListener accepts one connection.
+type pipeListener struct {
+	ch        chan net.Conn
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.closeOnce.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+// pipeConn returns a WebSocket connection to handler over net.Pipe, which
+// has no buffers: a write waits until the other side reads, like when the
+// network stalls.
+func pipeConn(t *testing.T, handler func(*websocket.Conn)) *websocket.Conn {
+	t.Helper()
+	cli, srv := net.Pipe()
+	l := &pipeListener{ch: make(chan net.Conn, 1), done: make(chan struct{})}
+	l.ch <- srv
+	hs := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("Upgrade: %v", err)
+			return
+		}
+		defer conn.Close()
+		handler(conn)
+	})}
+	go hs.Serve(l)
+	t.Cleanup(func() { hs.Close() })
+	d := websocket.Dialer{NetDialContext: func(context.Context, string, string) (net.Conn, error) { return cli, nil }}
+	conn, _, err := d.Dial("ws://example.com/ws", nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	return conn
+}
+
+func setControlWriteTimeout(t *testing.T, d time.Duration) {
+	orig := controlWriteTimeout
+	controlWriteTimeout = d
+	t.Cleanup(func() { controlWriteTimeout = orig })
+}
+
+// A stall that is shorter than controlWriteTimeout doesn't lose data.
+func TestTunnelShortStall(t *testing.T) {
+	setControlWriteTimeout(t, 2*time.Second)
+	got := make(chan string, 1)
+	conn := pipeConn(t, func(conn *websocket.Conn) {
+		conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(time.Second))
+		// Don't read the pong for a while.
+		time.Sleep(500 * time.Millisecond)
+		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for {
+			mt, msg, err := conn.ReadMessage()
+			if err != nil {
+				got <- ""
+				return
+			}
+			if mt == websocket.BinaryMessage {
+				got <- string(msg)
+				break
+			}
+		}
+		conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		conn.ReadMessage()
+	})
+	pr, pw := io.Pipe()
+	go func() {
+		time.Sleep(time.Second)
+		pw.Write([]byte("hello"))
+	}()
+	var out bytes.Buffer
+	if err := tunnel(context.Background(), conn, pr, &out); err != nil {
+		t.Errorf("tunnel = %v, want nil", err)
+	}
+	if g := <-got; g != "hello" {
+		t.Errorf("server got %q, want %q", g, "hello")
+	}
+}
+
+// A stall that is longer than controlWriteTimeout breaks the connection,
+// and is an error, even when the server then closes the connection.
+func TestTunnelLongStall(t *testing.T) {
+	setControlWriteTimeout(t, 200*time.Millisecond)
+	conn := pipeConn(t, func(conn *websocket.Conn) {
+		conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(time.Second))
+		// Don't read the pong.
+		time.Sleep(time.Second)
+		conn.NetConn().Close()
+	})
+	pr, _ := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	err := tunnel(ctx, conn, pr, &out)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("tunnel = %v, want %v", err, os.ErrDeadlineExceeded)
+	}
+}
+
 func TestWarnAboutSSHScope(t *testing.T) {
 	m := newMockServer(t)
+	// The token is exposed to the backend even when it isn't cached.
 	for _, tc := range []struct {
-		args []string
-		warn bool
+		args       []string
+		warn       bool
+		warnCached bool
 	}{
-		{args: []string{"-scopes=ssh", "-cache-token"}, warn: true},
-		{args: []string{"-scopes=ws, ssh", "-cache-token"}, warn: true},
-		{args: []string{"-scopes=ssh"}, warn: false},
-		{args: []string{"-scopes=ssh", "-cache-token=false"}, warn: false},
-		{args: []string{"-scopes=ssh-tunnel", "-cache-token"}, warn: false},
-		{args: []string{"-cache-token"}, warn: false},
+		{args: []string{"-scopes=ssh", "-cache-token"}, warn: true, warnCached: true},
+		{args: []string{"-scopes=ws, ssh", "-cache-token"}, warn: true, warnCached: true},
+		{args: []string{"-scopes=ssh"}, warn: true},
+		{args: []string{"-scopes=ssh", "-cache-token=false"}, warn: true},
+		{args: []string{"-scopes=ssh-tunnel", "-cache-token"}},
+		{args: []string{"-cache-token"}},
 	} {
 		args := append([]string{"-client-id=cid", "-qr=false"}, tc.args...)
 		r := m.run(t, t.TempDir(), append(args, m.wsURL("/auth"))...)
@@ -596,6 +742,9 @@ func TestWarnAboutSSHScope(t *testing.T) {
 		}
 		if got := strings.Contains(r.stderr.String(), `Warning: -scopes includes "ssh"`); got != tc.warn {
 			t.Errorf("run(%v) warning = %v, want %v\nstderr: %s", tc.args, got, tc.warn, r.stderr.String())
+		}
+		if got := strings.Contains(r.stderr.String(), "stored on disk"); got != tc.warnCached {
+			t.Errorf("run(%v) warning about the cache = %v, want %v\nstderr: %s", tc.args, got, tc.warnCached, r.stderr.String())
 		}
 	}
 }
@@ -822,5 +971,67 @@ func TestMTLS(t *testing.T) {
 	}
 	if got := m.wsCalls.Load(); got != 2 {
 		t.Errorf("WebSocket connections = %d, want 2", got)
+	}
+}
+
+func TestHostPort(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://example.com/p":      "example.com:443",
+		"https://EXAMPLE.com:443/p":  "example.com:443",
+		"https://example.com:8443/p": "example.com:8443",
+		"http://localhost/p":         "localhost:80",
+		"https://[::1]/p":            "[::1]:443",
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hostPort(u); got != want {
+			t.Errorf("hostPort(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// -oidc-url with the default port is on the same host.
+	_, base, err := parseWebSocketURL("wss://example.com/ws")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := parseOIDCURL("https://example.com:443/oidc/", base); err != nil || got != "https://example.com:443/oidc" {
+		t.Errorf("parseOIDCURL = %q, %v", got, err)
+	}
+}
+
+// The OIDC requests use the proxy that the environment selects for the
+// OIDC URL.
+func TestOIDCRequestsUseProxyForTheirURL(t *testing.T) {
+	m := newMockServer(t)
+	var connects atomic.Int32
+	proxy := connectProxy(t, &connects)
+	proxyURL, _ := url.Parse(proxy.URL)
+	var asked []string
+	var mu sync.Mutex
+
+	var r testRun
+	a := m.newApp(t, t.TempDir(), "hello", &r)
+	a.proxy = func(req *http.Request) (*url.URL, error) {
+		mu.Lock()
+		asked = append(asked, req.URL.String())
+		mu.Unlock()
+		return proxyURL, nil
+	}
+	if err := a.run(context.Background(), []string{"-insecuredns", "-client-id=cid", "-qr=false", "-oidc-url=" + m.server.URL + "/prefix", m.wsURL("/auth")}); err != nil {
+		t.Fatalf("run: %v\nstderr: %s", err, r.stderr.String())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, want := range []string{
+		m.server.URL + "/prefix",
+		m.server.URL + "/prefix/.well-known/openid-configuration",
+		m.server.URL + "/device/authorization",
+		m.server.URL + "/token",
+	} {
+		if !slices.Contains(asked, want) {
+			t.Errorf("proxy wasn't selected for %s; asked for %v", want, asked)
+		}
 	}
 }

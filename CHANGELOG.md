@@ -41,7 +41,7 @@
 ### :lock: Security fixes
 
 * `webSockets` endpoints with `scopes: []` accepted access tokens with any scope, e.g. an `ssh` token from `ssh-cert`.
-  Without `scopes`, access tokens need the `sso` scope.
+  Without `scopes`, access tokens need the `sso` scope when an SSO rule applies to the endpoint.
 * `webSockets` endpoints with `scopes` on a backend without SSO were open to all clients: the scopes were ignored.
   Both configurations are now rejected.
 

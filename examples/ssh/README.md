@@ -244,8 +244,8 @@ tokens with the `sshterm-wss` scope, so neither token can be used in place of th
 access token can be used on the rest of the backend: it is only available to browser sessions.
 
 By default, `wssclient` doesn't store the access token, and each connection needs a browser authorization, which is
-fine for a single interactive session. With `-cache-token` in the `ProxyCommand` below, later connections reuse the
-token until it expires; with `tokenLifetime: 5m`, that is only a few minutes. Connections that are already open stay
+fine for a single interactive session. If you add `-cache-token` to the `ProxyCommand` below, later connections reuse
+the token until it expires; with `tokenLifetime: 5m`, that is only a few minutes. Connections that are already open stay
 open.
 
 Get a certificate with `ssh-cert config -base-url=https://ssh.example.com -client-id=ssh-cert ~/.ssh/id_ed25519.pub`
@@ -300,7 +300,9 @@ Host ssh.example.com-wss
   ProxyCommand /path/to/wssclient wss://ssh.example.com/_ws/sshterm-server
 ```
 
-Only the jump host's endpoint is exempt: the web app and the other WebSocket endpoints under `/_ws/` still require SSO.
+Exceptions are path prefixes, so `/_ws/sshterm-server` also exempts any other path that starts with it, e.g.
+`/_ws/sshterm-server2`: don't give other `sshterm-server` endpoints names that start with `sshterm-server`. The web app
+and the other WebSocket endpoints under `/_ws/` still require SSO.
 The `/cert` endpoint must stay behind SSO, since the SSH CA uses SSO to identify the user who gets the certificate.
 `ssh-cert` gets an access token with the `ssh` scope as before.
 

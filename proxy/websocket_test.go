@@ -42,9 +42,9 @@ import (
 
 // TestWebSocketsAuthentication checks the authentication combinations
 // that wssclient supports: none, mTLS, SSO, both, and SSO with an
-// exception for the WebSocket endpoint. It also checks that access tokens
-// for the WebSocket endpoint and for the SSH CA can't be used in place of
-// each other.
+// exception for the WebSocket endpoint, with access tokens and browser
+// sessions. It also checks that access tokens for the WebSocket endpoint
+// and for the SSH CA can't be used in place of each other.
 func TestWebSocketsAuthentication(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -137,6 +137,7 @@ func TestWebSocketsAuthentication(t *testing.T) {
 				ws("mtls.example.com"),
 				ws("sso.example.com", "wss"),
 				ws("ssoex.example.com"),
+				ws("ssoexscopes.example.com", "wss"),
 				ws("both.example.com", "wss"),
 			},
 			Backends: []*Backend{
@@ -145,6 +146,7 @@ func TestWebSocketsAuthentication(t *testing.T) {
 				{ServerNames: Strings{"mtls.example.com"}, Mode: "LOCAL", ClientAuth: clientAuth},
 				{ServerNames: Strings{"sso.example.com"}, Mode: "LOCAL", SSO: sso()},
 				{ServerNames: Strings{"ssoex.example.com"}, Mode: "LOCAL", SSO: sso(&SSORule{Exceptions: Strings{"/ws"}})},
+				{ServerNames: Strings{"ssoexscopes.example.com"}, Mode: "LOCAL", SSO: sso(&SSORule{Exceptions: Strings{"/ws"}})},
 				{ServerNames: Strings{"both.example.com"}, Mode: "LOCAL", ClientAuth: clientAuth, SSO: sso()},
 			},
 		},
@@ -198,12 +200,28 @@ func TestWebSocketsAuthentication(t *testing.T) {
 		}
 		return http.Header{"Authorization": {"Bearer " + tok}}
 	}
+	// browserSession returns the Cookie header of a browser session.
+	// Browser sessions have no scopes.
+	browserSession := func(host string) string {
+		req, err := http.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		if err := setAuthCookie(req, "alice@example.com", host, "https://login.example.com/", proxy.tokenManager); err != nil {
+			t.Fatalf("setAuthCookie: %v", err)
+		}
+		return req.Header.Get("Cookie")
+	}
 
 	// wsEcho connects to the WebSocket endpoint and sends a message that
 	// the echo server sends back.
-	wsEcho := func(host, tok string, withCert bool) error {
+	wsEcho := func(host, tok, cookie string, withCert bool) error {
 		dialer := websocket.Dialer{NetDialTLSContext: dialTLS(host, withCert)}
-		conn, resp, err := dialer.DialContext(ctx, "wss://"+host+"/ws", header(tok))
+		h := header(tok)
+		if cookie != "" {
+			h = http.Header{"Cookie": {cookie}}
+		}
+		conn, resp, err := dialer.DialContext(ctx, "wss://"+host+"/ws", h)
 		if err != nil {
 			if resp != nil {
 				return fmt.Errorf("status %d", resp.StatusCode)
@@ -231,6 +249,7 @@ func TestWebSocketsAuthentication(t *testing.T) {
 		desc     string
 		host     string
 		token    string
+		cookie   string
 		withCert bool
 		wantErr  string
 	}{
@@ -245,13 +264,20 @@ func TestWebSocketsAuthentication(t *testing.T) {
 		{desc: "sso with sso token", host: "sso.example.com", token: token("sso.example.com", "wssclient", "sso"), wantErr: "status 403"},
 		{desc: "sso with token for another host", host: "sso.example.com", token: token("both.example.com", "wssclient", "wss"), wantErr: "status 403"},
 
+		{desc: "sso with browser session", host: "sso.example.com", cookie: browserSession("sso.example.com")},
+
 		{desc: "sso exception without token", host: "ssoex.example.com"},
+
+		// The endpoint's scopes apply even though no SSO rule does.
+		{desc: "sso exception and scopes with wss token", host: "ssoexscopes.example.com", token: token("ssoexscopes.example.com", "wssclient", "wss")},
+		{desc: "sso exception and scopes without token", host: "ssoexscopes.example.com", wantErr: "status 403"},
+		{desc: "sso exception and scopes with ssh token", host: "ssoexscopes.example.com", token: token("ssoexscopes.example.com", "ssh-cert", "ssh"), wantErr: "status 403"},
 
 		{desc: "mtls and sso", host: "both.example.com", token: token("both.example.com", "wssclient", "wss"), withCert: true},
 		{desc: "mtls and sso without token", host: "both.example.com", withCert: true, wantErr: "status 403"},
 		{desc: "mtls and sso without cert", host: "both.example.com", token: token("both.example.com", "wssclient", "wss"), wantErr: "certificate required"},
 	} {
-		err := wsEcho(tc.host, tc.token, tc.withCert)
+		err := wsEcho(tc.host, tc.token, tc.cookie, tc.withCert)
 		if tc.wantErr == "" && err != nil {
 			t.Errorf("%s: %v", tc.desc, err)
 		}

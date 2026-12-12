@@ -51,7 +51,8 @@ wssclient wss://ssh.example.com/ws
 
 If the same host has an SSH CA, its certificate endpoint must still be
 protected by SSO. Keep SSO on the backend, and exempt only the WebSocket
-endpoint with an SSO rule's `exceptions`.
+endpoint with an SSO rule's `exceptions`. Exceptions are path prefixes:
+`/ws` also exempts e.g. `/ws2`.
 
 ### With mTLS
 
@@ -127,9 +128,10 @@ So request a scope that only the WebSocket endpoint accepts, e.g.
   accepts tokens with the `ssh` scope, so a stolen copy of the token could be
   used to get new SSH certificates. When those certificates are also what
   authenticates the SSH connections through the tunnel, the token alone would
-  give SSH access. `ssh-cert` doesn't store its token, but `wssclient` does
-  with `-cache-token`, and then it shows a warning when `-scopes` includes
-  `ssh`.
+  give SSH access. Unlike `ssh-cert`'s token, `wssclient`'s token is sent to
+  the WebSocket endpoint, tlsproxy forwards it to the endpoint's backend, if
+  any, and it is stored on disk with `-cache-token`. `wssclient` shows a warning when `-scopes`
+  includes `ssh`.
 * **Avoid the `sso` scope.** It is what SSO rules without `scopes` require
   from access tokens, so it is accepted on every path that such a rule
   covers, not only on the WebSocket endpoint. When `sso` isn't in the local
@@ -204,7 +206,9 @@ Flags:
 ## Notes
 
 * `wssclient` uses the HTTP proxy from the `HTTPS_PROXY` and `NO_PROXY`
-  environment variables. ECH can't be used through a proxy.
+  environment variables. ECH can't be used through a proxy. With an
+  `https://` proxy that asks for a client certificate, the `-cert`
+  certificate is also sent to the proxy.
 * A WebSocket connection can't be half-closed. When stdin reaches EOF,
   `wssclient` stops sending but keeps writing the server's data to stdout until
   the server closes the connection.

@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +53,11 @@ const (
 	// handshakeTimeout bounds the TCP, TLS, and WebSocket handshakes.
 	handshakeTimeout = 30 * time.Second
 )
+
+// controlWriteTimeout bounds writing a ping or pong. When it expires while
+// the frame is being written, i.e. the network hasn't taken any data for
+// that long, the connection can't be used anymore. A variable for tests.
+var controlWriteTimeout = 30 * time.Second
 
 // handshakeError is returned when the server doesn't accept the WebSocket
 // handshake.
@@ -86,7 +92,6 @@ func (e *handshakeError) isAuthFailure() bool {
 
 type dialer struct {
 	opts    clienttls.Options
-	tc      *tls.Config
 	proxy   *url.URL
 	rootCAs func(*tls.Config) // For tests.
 }
@@ -158,21 +163,50 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// fatal receives the error that broke the connection when a write
+	// timed out. It ends the session with that error.
+	fatal := make(chan error, 1)
+	fail := func(err error) {
+		select {
+		case fatal <- err:
+		default:
+		}
+		cancel()
+	}
+	// writeControl writes a ping or pong. It returns false when the
+	// session should stop sending them.
+	writeControl := func(messageType int, data []byte) bool {
+		err := conn.WriteControl(messageType, data, time.Now().Add(controlWriteTimeout))
+		var ne net.Error
+		switch {
+		case err == nil:
+			return true
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			// The network didn't take the frame in time. The
+			// connection is broken, and all later writes would
+			// fail.
+			fail(err)
+			return false
+		case errors.As(err, &ne) && ne.Timeout():
+			// Timed out waiting for the connection while a large
+			// data message is being sent. Nothing was written: skip
+			// this one.
+			return true
+		default:
+			// The connection is closing. The reader decides how the
+			// session ends.
+			return false
+		}
+	}
+
 	extendDeadline := func() {
 		conn.SetReadDeadline(time.Now().Add(readTimeout))
 	}
 	extendDeadline()
 	conn.SetPingHandler(func(data string) error {
 		extendDeadline()
-		err := conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(5*time.Second))
-		if errors.Is(err, websocket.ErrCloseSent) {
-			return nil
-		}
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return nil
-		}
-		return err
+		writeControl(websocket.PongMessage, []byte(data))
+		return nil
 	})
 	conn.SetPongHandler(func(string) error {
 		extendDeadline()
@@ -201,11 +235,7 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
-				// A timeout only means that a large data
-				// message is being sent: skip this ping.
-				var ne net.Error
-				if err != nil && !(errors.As(err, &ne) && ne.Timeout()) {
+				if !writeControl(websocket.PingMessage, nil) {
 					return
 				}
 			}
@@ -218,7 +248,9 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 	// A write error doesn't end the session: when the server closes the
 	// connection while data is being sent, writes fail before the reader
 	// sees the close. The reader decides how the session ended. If the
-	// connection is broken, reads fail too, or time out.
+	// connection is broken, reads fail too, or time out. Data writes have
+	// no deadline, so they only time out after a ping or pong did, which
+	// already ended the session.
 	writeErr := make(chan error, 1)
 	go func() {
 		buf := make([]byte, bufferSize)
@@ -242,12 +274,21 @@ func tunnel(ctx context.Context, conn *websocket.Conn, stdin io.Reader, stdout i
 	for {
 		messageType, r, err := conn.NextReader()
 		if err != nil {
+			// A write that timed out broke the connection, and
+			// data from stdin may have been lost.
+			select {
+			case err := <-fatal:
+				return err
+			default:
+			}
 			// CloseAbnormalClosure means that the server closed the
 			// TCP connection without a close message, which is how
 			// tlsproxy ends the session when its backend closes the
 			// connection. It is the equivalent of EOF on a TCP
-			// connection. Timeouts and resets are other errors.
-			if ctx.Err() != nil || websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+			// connection. CloseNoStatusReceived is a close message
+			// without a status code. Timeouts and resets are other
+			// errors.
+			if ctx.Err() != nil || websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived, websocket.CloseAbnormalClosure) {
 				return nil
 			}
 			// A write error, if any, is the more likely cause.
