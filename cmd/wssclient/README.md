@@ -1,16 +1,17 @@
 # wssclient
 
 `wssclient` connects to a `tlsproxy` WebSocket endpoint and tunnels its stdin
-and stdout through the connection, using binary messages. It can get an access
-token for the endpoint with OAuth 2.0 Device Authorization.
+and stdout through the connection, using binary messages. Authentication is
+optional: it can authenticate with a TLS client certificate (mTLS), with an
+access token that it gets with OAuth 2.0 Device Authorization, with both, or
+with neither.
 
 It is similar to [`tlsclient`](../tlsclient#readme), but it uses ordinary
 HTTPS, so it works through HTTP proxies and networks that only allow web
 traffic, and it can authenticate users with SSO instead of only mTLS. It is
 particularly useful as a proxy command for `ssh`.
 
-It supports mTLS client authentication and Encrypted Client Hello (ECH),
-matching `tlsclient`.
+It also supports Encrypted Client Hello (ECH), matching `tlsclient`.
 
 ## Installation
 
@@ -22,7 +23,60 @@ Or download a prebuilt binary from the GitHub Releases page.
 
 ## Server Configuration
 
-Configure a WebSocket endpoint, and a local OIDC server on the same host:
+The WebSocket endpoint can be open to everyone, or require mTLS, SSO, or both.
+`wssclient` works with any of these configurations.
+
+### Without authentication
+
+```yaml
+webSockets:
+- endpoint: https://ssh.example.com/ws
+  address: 192.168.1.10:22
+
+backends:
+- serverNames:
+  - ssh.example.com
+  mode: local
+```
+
+Anyone who can reach `tlsproxy` can then connect to the service, so the
+service must authenticate its users itself, e.g. an SSH server, or the
+built-in SSH jump host of
+[`sshterm-server`](https://github.com/c2FmZQ/sshterm#readme). Run `wssclient`
+without `-client-id`:
+
+```console
+wssclient wss://ssh.example.com/ws
+```
+
+If the same host has an SSH CA, its certificate endpoint must still be
+protected by SSO. Keep SSO on the backend, and exempt only the WebSocket
+endpoint with an SSO rule's `exceptions`.
+
+### With mTLS
+
+Add `clientAuth` to the backend:
+
+```yaml
+backends:
+- serverNames:
+  - ssh.example.com
+  mode: local
+  clientAuth:
+    rootCAs:
+    - my-ca # definition omitted for this example
+```
+
+Run `wssclient` with `-cert` and `-key`, without `-client-id`:
+
+```console
+wssclient -cert=client.pem -key=client.key wss://ssh.example.com/ws
+```
+
+### With SSO
+
+Add SSO and a local OIDC server to the backend. `wssclient` gets an access
+token from the local OIDC server:
 
 ```yaml
 webSockets:
@@ -44,6 +98,9 @@ backends:
       - id: wssclient
 ```
 
+Run `wssclient` with `-client-id`, see [Usage](#usage). It can be combined
+with mTLS.
+
 The access token is only valid on the host where it was issued, so the
 WebSocket endpoint must be on the same host as the local OIDC server. If the
 local OIDC server has a `pathPrefix`, use `-oidc-url`. Use a
@@ -54,6 +111,8 @@ To connect to the built-in SSH jump host of
 [SSH example](../../examples/ssh#5-command-line-ssh-through-the-jump-host-wssclient).
 
 ## Choosing scopes
+
+This section only applies when the endpoint requires SSO.
 
 The access token is a bearer token: anyone who gets a copy can use it, until
 it expires, for everything that its scopes allow on that host. With
@@ -124,12 +183,13 @@ ssh user@ssh.example.com
 `wssclient` writes all its messages to stderr. Its stdout only receives the
 data from the server.
 
-Without `-client-id`, `wssclient` connects without an access token, e.g. to an
-endpoint that only requires mTLS.
+Without `-client-id`, `wssclient` connects without an access token, to an
+endpoint that doesn't require SSO. See
+[Server Configuration](#server-configuration).
 
 Flags:
 
-* `-client-id=<id>`: The OAuth2 client ID. When set, an access token is obtained with Device Authorization.
+* `-client-id=<id>`: The OAuth2 client ID. When set, an access token is obtained with Device Authorization. Without it, `wssclient` connects without an access token.
 * `-scopes=<list>`: Comma-separated OAuth2 scopes to request. They must include one of the endpoint's `scopes`. See [Choosing scopes](#choosing-scopes).
 * `-oidc-url=<url>`: The base URL of the OIDC server, when it isn't the root of the WebSocket URL's host, e.g. `https://ssh.example.com/oidc` for a local OIDC server with `pathPrefix: /oidc`. It must be on the same host as the WebSocket URL.
 * `-cache-token`: Cache the access token on disk until it expires, so that later connections don't need a browser (defaults to `false`). See [Token lifetime and caching](#token-lifetime-and-caching).

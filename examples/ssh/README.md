@@ -191,9 +191,11 @@ Once running, open `https://ssh.example.com/` in your browser and connect direct
 ### 5. Command-line `ssh` through the jump host (`wssclient`)
 
 With [`wssclient`](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/wssclient#readme), the regular `ssh` command can
-also use the built-in jump host, through its WebSocket endpoint `/_ws/sshterm-server`. `wssclient` gets an access token
-for the WebSocket endpoint, and [`ssh-cert`](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/ssh-cert#readme) gets
-the SSH certificate that authenticates the user with the jump host and the target hosts.
+also use the built-in jump host, through its WebSocket endpoint `/_ws/sshterm-server`. In the configuration below,
+`wssclient` gets an access token for the WebSocket endpoint, and
+[`ssh-cert`](https://github.com/c2FmZQ/tlsproxy/tree/main/cmd/ssh-cert#readme) gets the SSH certificate that
+authenticates the user with the jump host and the target hosts. SSO on the WebSocket endpoint is optional: see
+[Without SSO on the WebSocket endpoint](#without-sso-on-the-websocket-endpoint).
 
 `tlsproxy` forwards `wssclient`'s access token to `sshterm-server`, and with `-cache-token`, `wssclient` stores it on
 disk. The token must not have the `ssh` scope, which the `/cert` endpoint accepts: a stolen token would then be enough
@@ -265,3 +267,42 @@ Host host1.example.com host2.example.com
 ```console
 ssh user@host1.example.com
 ```
+
+#### Without SSO on the WebSocket endpoint
+
+The jump host authenticates users with their SSH keys or certificates (see `data/sshterm/authorized_keys`), so its
+WebSocket endpoint doesn't need SSO: it can be open to everyone, like an SSH server on the internet. `wssclient` then
+doesn't need an access token, so there is no token to store, forward, or steal. Exempt the endpoint from the SSO rule,
+and remove the `/_ws/` rule, the `sshterm-wss` scope, and the `wssclient` client:
+
+```yaml
+    rules:
+    - exceptions:
+      - /ssh.webmanifest
+      - /ssh.png
+      - /_ws/sshterm-server
+      acl:
+      - alice@example.com
+      - bob@example.com
+    localOIDCServer:
+      scopes:
+      - ssh
+      clients:
+      - id: ssh-cert
+```
+
+Then run `wssclient` without `-client-id` and `-scopes`:
+
+```
+Host ssh.example.com-wss
+  HostName ssh.example.com
+  HostKeyAlias ssh.example.com-wss
+  ProxyCommand /path/to/wssclient wss://ssh.example.com/_ws/sshterm-server
+```
+
+Only the jump host's endpoint is exempt: the web app and the other WebSocket endpoints under `/_ws/` still require SSO.
+The `/cert` endpoint must stay behind SSO, since the SSH CA uses SSO to identify the user who gets the certificate.
+`ssh-cert` gets an access token with the `ssh` scope as before.
+
+`wssclient` can also authenticate with a TLS client certificate (`-cert` and `-key`) when the backend has
+`clientAuth`, with or without SSO. `clientAuth` applies to the whole backend, including the web app.
