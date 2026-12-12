@@ -201,6 +201,7 @@ Flags:
 * `-ech=<configlist>`: Base64-encoded ECH ConfigList.
 * `-publicname=<name>`: ECH Public Name used to retrieve the ECH ConfigList.
 * `-insecuredns`: Use the default Go DNS resolver instead of DNS-over-HTTPS.
+* `-protocols=<list>`: Comma-separated HTTP protocols to use for the WebSocket connection: `h3` (HTTP/3, RFC 9220), `h2` (HTTP/2, RFC 8441), and `http/1.1` (defaults to `h2,http/1.1`). See [HTTP protocols](#http-protocols).
 * `-v`: Show version information.
 
 ## Notes
@@ -212,4 +213,31 @@ Flags:
 * A WebSocket connection can't be half-closed. When stdin reaches EOF,
   `wssclient` stops sending but keeps writing the server's data to stdout until
   the server closes the connection.
-* `wssclient` connects with HTTP/1.1. HTTP/2 and HTTP/3 aren't supported.
+
+## HTTP protocols
+
+`wssclient` can open the WebSocket connection over HTTP/1.1, HTTP/2, or
+HTTP/3. `-protocols` lists the protocols that it may use, in any order. It
+tries them in this order:
+
+1. `h3`: HTTP/3, over QUIC. When the HTTP/3 connection fails, or the server
+   rejects WebSockets over HTTP/3, `wssclient` tries the next protocols.
+2. `h2` and `http/1.1`: over TCP. The server chooses one of them during the
+   TLS handshake. When the server chooses HTTP/2 but doesn't accept WebSockets
+   over HTTP/2, `wssclient` tries again with HTTP/1.1, if it is in the list.
+
+By default, `wssclient` uses `h2,http/1.1`. HTTP/3 is opt-in, e.g.
+`-protocols=h3,h2,http/1.1`: when a network blocks UDP, trying HTTP/3 first
+would delay each connection until the QUIC handshake times out. With a
+single protocol, e.g. `-protocols=h3`, `wssclient` doesn't fall back to
+another one.
+
+`tlsproxy` accepts all three protocols on its `webSockets` endpoints and on
+the WebSocket endpoints of its backends.
+
+* `h3` can't be used through an HTTP proxy. With a proxy, `wssclient` skips
+  it, or fails if it is the only protocol in the list.
+* Before Go 1.28, HTTP/2 needs a binary built with `-tags http2legacy`, like
+  the release binaries ([go.dev/issue/53208](https://go.dev/issue/53208)).
+  Without it, `wssclient` uses HTTP/1.1 instead, or fails with
+  `-protocols=h2`.

@@ -428,11 +428,20 @@ func TestQUICMultiStream(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ListenAddr: %v", err)
 			}
-			defer ln.Close()
 			t.Logf("QUIC LISTENER: %s", ln.Addr())
 
+			// The accept loop logs with t, so it must end before the
+			// test does.
 			ch := make(chan struct{})
+			stop := make(chan struct{})
+			acceptDone := make(chan struct{})
+			defer func() {
+				close(stop)
+				ln.Close()
+				<-acceptDone
+			}()
 			go func() {
+				defer close(acceptDone)
 				for {
 					conn, err := ln.Accept(ctx)
 					if err != nil {
@@ -441,7 +450,11 @@ func TestQUICMultiStream(t *testing.T) {
 					}
 					t.Logf("Accepted connection")
 					server.run(conn)
-					ch <- struct{}{}
+					select {
+					case ch <- struct{}{}:
+					case <-stop:
+						return
+					}
 				}
 			}()
 

@@ -100,6 +100,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	echFlag := fs.String("ech", "", "Use this ECH ConfigList.")
 	echPublicName := fs.String("publicname", "", "Use this ECH Public Name to retrieve the ECH ConfigList.")
 	insecureDNS := fs.Bool("insecuredns", false, "Use insecure DNS.")
+	protocolsFlag := fs.String("protocols", defaultProtocols, "Comma-separated HTTP protocols to use for the WebSocket connection: h3 (HTTP/3), h2 (HTTP/2), and http/1.1. h3 is tried first, then h2 or http/1.1, as the server supports.")
 	clientID := fs.String("client-id", "", "The OAuth2 client ID. When set, an access token is obtained with Device Authorization.")
 	scopes := fs.String("scopes", "", "Comma-separated OAuth2 scopes to request. They must include one of the endpoint's scopes.")
 	cacheToken := fs.Bool("cache-token", false, "Cache the access token on disk until it expires, so that later connections don't need a browser. Anyone who can read the file can use the token.")
@@ -127,6 +128,13 @@ func (a *app) run(ctx context.Context, args []string) error {
 	wsURL, baseURL, err := parseWebSocketURL(fs.Arg(0))
 	if err != nil {
 		return err
+	}
+	protos, err := parseProtocols(*protocolsFlag)
+	if err != nil {
+		return err
+	}
+	if wsURL.Scheme == "ws" && !protos.http1 {
+		return errors.New("-protocols: ws:// URLs require http/1.1")
 	}
 	if *clientID == "" {
 		for _, f := range []struct {
@@ -159,7 +167,12 @@ func (a *app) run(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("proxy: %w", err)
 	}
-	d := &dialer{opts: opts, proxy: proxyURL, rootCAs: a.rootCAs}
+	// Fail before device authorization.
+	if proxyURL != nil && !protos.h2 && !protos.http1 {
+		return errH3WithProxy
+	}
+	d := &dialer{opts: opts, protocols: protos, proxy: proxyURL, rootCAs: a.rootCAs}
+	defer d.close()
 
 	if *clientID == "" {
 		conn, err := d.dial(ctx, wsURL, "")
