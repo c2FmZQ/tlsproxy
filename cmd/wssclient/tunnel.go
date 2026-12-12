@@ -38,7 +38,10 @@ import (
 	"time"
 
 	"github.com/c2FmZQ/ech"
+	echquic "github.com/c2FmZQ/ech/quic"
 	"github.com/c2FmZQ/websocket"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 
 	"github.com/c2FmZQ/tlsproxy/cmd/internal/clienttls"
 )
@@ -50,7 +53,8 @@ const (
 	// readTimeout is how long to wait for anything from the server,
 	// including pongs, before assuming that the connection is dead.
 	readTimeout = 60 * time.Second
-	// handshakeTimeout bounds the TCP, TLS, and WebSocket handshakes.
+	// handshakeTimeout bounds the QUIC, TCP, TLS, and WebSocket
+	// handshakes of each attempt.
 	handshakeTimeout = 30 * time.Second
 )
 
@@ -91,20 +95,60 @@ func (e *handshakeError) isAuthFailure() bool {
 }
 
 type dialer struct {
-	opts    clienttls.Options
-	proxy   *url.URL
-	rootCAs func(*tls.Config) // For tests.
+	opts      clienttls.Options
+	protocols protocols
+	proxy     *url.URL
+	rootCAs   func(*tls.Config) // For tests.
+
+	// h3 is the HTTP/3 transport, created on first use. It is shared by
+	// all the connections, and closed by close.
+	h3 *http3.Transport
+}
+
+// close releases the resources of the dialer. The connections that it
+// opened can't be used after that.
+func (d *dialer) close() {
+	if d.h3 != nil {
+		d.h3.Close()
+	}
 }
 
 // dial opens a WebSocket connection to wsURL, with token as bearer token if
 // it isn't empty.
+//
+// With both h2 and http/1.1, the server chooses with ALPN. When the server
+// negotiates HTTP/2 but doesn't support WebSockets over HTTP/2, or this
+// binary can't use HTTP/2 Extended CONNECT, dial tries again with HTTP/1.1.
 func (d *dialer) dial(ctx context.Context, wsURL *url.URL, token string) (*websocket.Conn, error) {
-	tc, err := d.opts.TLSConfig()
-	if err != nil {
+	conn, negotiatedH2, err := d.dialProtocols(ctx, wsURL, token, d.protocols)
+	if err == nil || !d.protocols.h2 || !d.protocols.http1 || ctx.Err() != nil {
+		return conn, err
+	}
+	var he *handshakeError
+	switch {
+	case errors.Is(err, websocket.ErrHTTP2ExtendedConnectUnavailable):
+		// Don't try HTTP/2 again.
+		d.protocols.h2 = false
+	case !negotiatedH2:
+		return nil, err
+	case errors.As(err, &he) && he.status != http.StatusMethodNotAllowed:
+		// The server answered over HTTP/2, e.g. to require
+		// authentication.
 		return nil, err
 	}
-	// The proxy's WebSocket endpoints use HTTP/1.1 upgrades.
-	tc.NextProtos = []string{"http/1.1"}
+	conn, _, err = d.dialProtocols(ctx, wsURL, token, protocols{http1: true})
+	return conn, err
+}
+
+// dialProtocols opens a WebSocket connection with one of protos. It also
+// reports whether a TLS connection negotiated HTTP/2. When it uses a proxy,
+// the websocket package does the TLS handshakes, and falls back from HTTP/2
+// to HTTP/1.1 itself.
+func (d *dialer) dialProtocols(ctx context.Context, wsURL *url.URL, token string, protos protocols) (_ *websocket.Conn, negotiatedH2 bool, _ error) {
+	tc, err := d.opts.TLSConfig()
+	if err != nil {
+		return nil, false, err
+	}
 	if d.rootCAs != nil {
 		d.rootCAs(tc)
 	}
@@ -113,21 +157,41 @@ func (d *dialer) dial(ctx context.Context, wsURL *url.URL, token string) (*webso
 		HandshakeTimeout: handshakeTimeout,
 		ReadBufferSize:   bufferSize,
 		WriteBufferSize:  bufferSize,
+		Protocols:        &http.Protocols{},
 	}
+	wd.Protocols.SetHTTP1(protos.http1)
+	wd.Protocols.SetHTTP2(protos.h2)
 	if d.proxy != nil {
 		if d.opts.RequireECH() {
-			return nil, clienttls.ErrECHWithProxy
+			return nil, false, clienttls.ErrECHWithProxy
+		}
+		if !protos.h2 && !protos.http1 {
+			return nil, false, errors.New("h3 can't be used through an HTTP proxy: add h2 or http/1.1 to -protocols")
 		}
 		// The dialer does the TLS handshake with the server through
-		// the proxy's CONNECT tunnel.
+		// the proxy's CONNECT tunnel, and sets the ALPN protocols.
 		wd.Proxy = http.ProxyURL(d.proxy)
 		wd.TLSClientConfig = tc
 	} else {
 		tc.ServerName = wsURL.Hostname()
+		if protos.h3 {
+			wd.HTTP3Transport = d.http3Transport(tc)
+		}
+		tcpConfig := tc.Clone()
+		if protos.h2 {
+			tcpConfig.NextProtos = append(tcpConfig.NextProtos, "h2")
+		}
+		if protos.http1 {
+			tcpConfig.NextProtos = append(tcpConfig.NextProtos, "http/1.1")
+		}
 		wd.NetDialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			ed := ech.NewDialer()
 			clienttls.ConfigureDialer(d.opts, ed)
-			return ed.Dial(ctx, network, addr, tc)
+			conn, err := ed.Dial(ctx, network, addr, tcpConfig)
+			if err == nil && conn.ConnectionState().NegotiatedProtocol == "h2" {
+				negotiatedH2 = true
+			}
+			return conn, err
 		}
 	}
 
@@ -141,12 +205,28 @@ func (d *dialer) dial(ctx context.Context, wsURL *url.URL, token string) (*webso
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			he.location = resp.Header.Get("Location")
 		}
-		return nil, he
+		return nil, negotiatedH2, he
 	}
 	if err != nil {
-		return nil, err
+		return nil, negotiatedH2, err
 	}
-	return conn, nil
+	return conn, negotiatedH2, nil
+}
+
+// http3Transport returns the HTTP/3 transport, which uses tc, with ECH if
+// the options require it.
+func (d *dialer) http3Transport(tc *tls.Config) *http3.Transport {
+	if d.h3 == nil {
+		d.h3 = &http3.Transport{
+			TLSClientConfig: tc.Clone(),
+			Dial: func(ctx context.Context, addr string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+				ed := echquic.NewDialer(qc)
+				clienttls.ConfigureDialer(d.opts, ed)
+				return ed.Dial(ctx, "udp", addr, tc)
+			},
+		}
+	}
+	return d.h3
 }
 
 // tunnel copies stdin to the WebSocket connection, and the connection to

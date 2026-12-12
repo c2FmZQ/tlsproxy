@@ -16,7 +16,7 @@ require (
 	github.com/c2FmZQ/tlsproxy/jwks v0.0.0-20261208155513-1b8515031a57
 	github.com/c2FmZQ/tpm v0.6.0
 	github.com/c2FmZQ/webauthn v0.1.0
-	github.com/c2FmZQ/websocket v0.1.0
+	github.com/c2FmZQ/websocket v0.3.0
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/go-test/deep v1.1.0
 	github.com/golang-jwt/jwt/v5 v5.4.0

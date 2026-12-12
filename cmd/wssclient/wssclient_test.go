@@ -53,6 +53,7 @@ import (
 	"time"
 
 	"github.com/c2FmZQ/websocket"
+	"github.com/quic-go/quic-go/http3"
 
 	"github.com/c2FmZQ/tlsproxy/cmd/internal/deviceauth"
 )
@@ -71,6 +72,9 @@ type mockServer struct {
 	authCalls  atomic.Int32
 	tokenCalls atomic.Int32
 	wsCalls    atomic.Int32
+	// wsProto is the HTTP major version of the last WebSocket
+	// connection.
+	wsProto atomic.Int32
 
 	mu          sync.Mutex
 	validTokens map[string]bool
@@ -87,6 +91,26 @@ func newMockServer(t *testing.T) *mockServer {
 // newMockServerTLS is like newMockServer, and calls configTLS to change the
 // server's TLS config, e.g. to require client certificates.
 func newMockServerTLS(t *testing.T, configTLS func(*tls.Config)) *mockServer {
+	t.Helper()
+	return newMockServerWith(t, serverOptions{configTLS: configTLS})
+}
+
+// serverOptions are the options of newMockServerWith.
+type serverOptions struct {
+	// configTLS changes the server's TLS config, e.g. to require client
+	// certificates.
+	configTLS func(*tls.Config)
+	// h2 enables HTTP/2. The tests enable Extended CONNECT with
+	// h2xconnect.
+	h2 bool
+	// h3 also serves HTTP/3 on the same port.
+	h3 bool
+	// tcpHandler and h3Handler, if set, replace the handler for
+	// HTTP/1.1 and HTTP/2, or for HTTP/3.
+	tcpHandler, h3Handler http.Handler
+}
+
+func newMockServerWith(t *testing.T, opts serverOptions) *mockServer {
 	t.Helper()
 	m := &mockServer{validTokens: make(map[string]bool)}
 	mux := http.NewServeMux()
@@ -137,17 +161,43 @@ func newMockServerTLS(t *testing.T, configTLS func(*tls.Config)) *mockServer {
 		m.echo(w, r)
 	})
 	m.server = httptest.NewUnstartedServer(mux)
-	m.server.TLS = &tls.Config{}
-	if configTLS != nil {
-		configTLS(m.server.TLS)
+	if opts.tcpHandler != nil {
+		m.server.Config.Handler = opts.tcpHandler
 	}
+	m.server.TLS = &tls.Config{}
+	if opts.configTLS != nil {
+		opts.configTLS(m.server.TLS)
+	}
+	m.server.EnableHTTP2 = opts.h2
 	m.server.StartTLS()
 	t.Cleanup(m.server.Close)
+
+	if opts.h3 {
+		// The same address as the TLS server, over UDP.
+		addr := m.server.Listener.Addr().(*net.TCPAddr)
+		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: addr.IP, Port: addr.Port})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		h3 := &http3.Server{
+			TLSConfig: http3.ConfigureTLSConfig(m.server.TLS.Clone()),
+			Handler:   mux,
+		}
+		if opts.h3Handler != nil {
+			h3.Handler = opts.h3Handler
+		}
+		go h3.Serve(udpConn)
+		t.Cleanup(func() {
+			h3.Close()
+			udpConn.Close()
+		})
+	}
 	return m
 }
 
 func (m *mockServer) echo(w http.ResponseWriter, r *http.Request) {
 	m.wsCalls.Add(1)
+	m.wsProto.Store(int32(r.ProtoMajor))
 	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -458,6 +508,9 @@ func TestArgs(t *testing.T) {
 		{args: []string{"https://example.com/ws"}, wantErr: "scheme must be wss"},
 		{args: []string{"ws://example.com/ws"}, wantErr: "wss is required"},
 		{args: []string{"wss://user@example.com/ws"}, wantErr: "user info"},
+		{args: []string{"-protocols=", "wss://example.com/ws"}, wantErr: "at least one"},
+		{args: []string{"-protocols=h4", "wss://example.com/ws"}, wantErr: "unknown protocol"},
+		{args: []string{"-protocols=h2,h3", "ws://localhost/ws"}, wantErr: "ws:// URLs require http/1.1"},
 	} {
 		var r testRun
 		err := m.newApp(t, t.TempDir(), "", &r).run(context.Background(), tc.args)
