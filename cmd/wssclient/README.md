@@ -237,7 +237,7 @@ the WebSocket endpoints of its backends.
 
 * `h3` can't be used through an HTTP proxy. With a proxy, `wssclient` skips
   it, or fails if it is the only protocol in the list.
-* Before Go 1.28, HTTP/2 needs a binary built with `-tags http2legacy`, like
-  the release binaries ([go.dev/issue/53208](https://go.dev/issue/53208)).
-  Without it, `wssclient` uses HTTP/1.1 instead, or fails with
-  `-protocols=h2`.
+* Before Go 1.28, HTTP/2 needs a binary built with `-tags http2legacy`
+  ([go.dev/issue/53208](https://go.dev/issue/53208)). Go 1.28+ supports
+  WebSockets over HTTP/2 natively. Without it, `wssclient` uses HTTP/1.1
+  instead, or fails with `-protocols=h2`.

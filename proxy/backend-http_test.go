@@ -1403,7 +1403,7 @@ func TestExtendedConnect(t *testing.T) {
 	h2Protocols.SetUnencryptedHTTP2(true)
 	h2Srv := &http.Server{
 		Protocols: h2Protocols,
-		// Go 1.28+: HTTP2: &http.HTTP2Config{EnableConnectProtocol: true},
+		HTTP2:     &http.HTTP2Config{EnableConnectProtocol: true},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			if req.Method != http.MethodConnect || req.Header.Get(":protocol") == "" {
 				http.Error(w, "not extended connect", http.StatusBadRequest)
@@ -1752,5 +1752,85 @@ func TestExtendedConnect(t *testing.T) {
 		if resp.StatusCode != http.StatusNotImplemented {
 			t.Errorf("h1backend non-websocket extended CONNECT status = %d, want 501", resp.StatusCode)
 		}
+	}
+}
+
+func TestMethodQueryPreservesBody(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	extCA, err := certmanager.New("root-ca.example.com", t.Logf)
+	if err != nil {
+		t.Fatalf("certmanager.New: %v", err)
+	}
+	l, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	beServer := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			b, err := io.ReadAll(req.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprintf(w, "%s %s", req.Method, b)
+		}),
+	}
+	go beServer.Serve(l)
+	defer beServer.Close()
+
+	proxy := newTestProxy(
+		&Config{
+			HTTPAddr: newPtr("localhost:0"),
+			TLSAddr:  newPtr("localhost:0"),
+			CacheDir: newPtr(t.TempDir()),
+			MaxOpen:  newPtr(100),
+			Backends: []*Backend{
+				{
+					ServerNames: Strings{"query.example.com"},
+					Mode:        "HTTP",
+					Addresses:   Strings{l.Addr().String()},
+				},
+			},
+		},
+		extCA,
+	)
+	if err := proxy.Start(ctx); err != nil {
+		t.Fatalf("proxy.Start: %v", err)
+	}
+	defer proxy.Stop()
+
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			ServerName: "query.example.com",
+			RootCAs:    extCA.RootCACertPool(),
+		},
+		ForceAttemptHTTP2: true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("SELECT * WHERE { ?s ?p ?o }"))
+		_ = pw.Close()
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodQuery, "https://"+proxy.listener.Addr().String()+"/sparql", pr)
+	if err != nil {
+		t.Fatalf("http.NewRequestWithContext: %v", err)
+	}
+	req.Host = "query.example.com"
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("io.ReadAll: %v", err)
+	}
+	if want := "QUERY SELECT * WHERE { ?s ?p ?o }"; string(got) != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

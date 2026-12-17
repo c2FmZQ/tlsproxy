@@ -22,6 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      # Work around quic-go v0.66.0 ClientHello scrambling hanging when Go 1.28's
+      # tlsechgrease=1 adds ECH GREASE without SNI (e.g., dialing an IP address).
+      # Remove once quic-go is fixed.
+      QUIC_GO_DISABLE_CLIENTHELLO_SCRAMBLING: "1"
     steps:
     - name: Checkout
       # https://github.com/actions/checkout/tree/v4.1.1
@@ -52,10 +57,6 @@ jobs:
       run: go test -failfast ./...
     - name: Run go tests (noquic)
       run: go test -failfast -tags noquic ./...
-    - name: Run go tests (http2legacy)
-      # Release binaries are built with -tags http2legacy, which enables
-      # the HTTP/2 WebSocket client on Go 1.27.
-      run: go test -failfast -tags http2legacy ./...
     - name: Run go tests (-race)
       run: go test -race -timeout=5m -failfast ./...
     - name: Run govulncheck

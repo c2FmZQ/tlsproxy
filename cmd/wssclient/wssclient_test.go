@@ -103,9 +103,10 @@ type serverOptions struct {
 	// configTLS changes the server's TLS config, e.g. to require client
 	// certificates.
 	configTLS func(*tls.Config)
-	// h2 enables HTTP/2. The tests enable Extended CONNECT with
-	// h2xconnect.
+	// h2 enables HTTP/2 (with Extended CONNECT enabled unless h2NoXConnect is set).
 	h2 bool
+	// h2NoXConnect disables HTTP/2 Extended CONNECT on the server.
+	h2NoXConnect bool
 	// h3 also serves HTTP/3 on the same port.
 	h3 bool
 	// h2NotAllowed and h3NotAllowed make the server answer 405 to
@@ -198,6 +199,11 @@ func newMockServerWith(t *testing.T, opts serverOptions) *mockServer {
 		opts.configTLS(m.server.TLS)
 	}
 	m.server.EnableHTTP2 = opts.h2
+	if opts.h2 && !opts.h2NoXConnect {
+		m.server.Config.HTTP2 = &http.HTTP2Config{
+			EnableConnectProtocol: true,
+		}
+	}
 	m.server.StartTLS()
 	t.Cleanup(m.server.Close)
 

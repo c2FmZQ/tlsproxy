@@ -1,4 +1,6 @@
 FROM golang:1.27.5-alpine3.24 AS build
+# Allow downloading go1.28rc1 until golang:1.28.0-alpine3.24 is published.
+ENV GOTOOLCHAIN=auto
 RUN apk update && apk upgrade
 RUN apk add ca-certificates bluefish
 
@@ -18,6 +20,6 @@ COPY --from=build /go/bin/tlsproxy /bin/
 EXPOSE 10080 10443 10443/udp
 USER 1000:1000
 VOLUME ["/config", "/.cache"]
-ENV GODEBUG="clobberfree=1,http2xconnect=1"
+ENV GODEBUG="clobberfree=1"
 
 ENTRYPOINT ["/bin/tlsproxy", "--config=/config/config.yaml", "--stdout"]

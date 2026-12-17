@@ -23,10 +23,6 @@
 
 package proxy
 
-// Enable HTTP/2 Extended CONNECT (RFC 8441) via GODEBUG=http2xconnect=1 before
-// net/http initializes (needed until Go 1.28's HTTP2Config.EnableConnectProtocol).
-import _ "github.com/c2FmZQ/websocket/h2xconnect"
-
 import (
 	"bytes"
 	"context"
@@ -398,10 +394,14 @@ func (be *Backend) reverseProxy() http.Handler {
 		// HTTP servers, lighttpd in particular.
 		//
 		// To improve compatibility, we explicitly set the value to 0
-		// the HTTP methods don't expect a body and the client didn't
-		// provide a content length.
-		if req.ContentLength < 0 && req.Method != http.MethodPost && req.Method != http.MethodPut && req.Method != http.MethodPatch && req.Method != http.MethodConnect {
-			req.ContentLength = 0
+		// when the HTTP method doesn't expect a body and the client
+		// didn't provide a content length.
+		switch req.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodConnect, http.MethodQuery:
+		default:
+			if req.ContentLength < 0 {
+				req.ContentLength = 0
+			}
 		}
 		if req.ContentLength == 0 && req.Body != nil {
 			req.Body.Close()
