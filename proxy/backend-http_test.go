@@ -1403,7 +1403,7 @@ func TestExtendedConnect(t *testing.T) {
 	h2Protocols.SetUnencryptedHTTP2(true)
 	h2Srv := &http.Server{
 		Protocols: h2Protocols,
-		// Go 1.28+: HTTP2: &http.HTTP2Config{EnableConnectProtocol: true},
+		HTTP2:     &http.HTTP2Config{EnableConnectProtocol: true},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			if req.Method != http.MethodConnect || req.Header.Get(":protocol") == "" {
 				http.Error(w, "not extended connect", http.StatusBadRequest)

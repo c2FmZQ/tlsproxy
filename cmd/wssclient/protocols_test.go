@@ -29,8 +29,6 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -38,14 +36,10 @@ import (
 	"time"
 
 	"github.com/c2FmZQ/websocket"
-	// Before Go 1.28, the HTTP/2 server only enables Extended CONNECT
-	// with GODEBUG=http2xconnect=1, which it reads when the program
-	// starts.
-	_ "github.com/c2FmZQ/websocket/h2xconnect"
 )
 
 // h2ClientSupported reports whether this binary can use WebSockets over
-// HTTP/2. On Go 1.27, it requires -tags http2legacy.
+// HTTP/2.
 func h2ClientSupported(t *testing.T) bool {
 	t.Helper()
 	m := newMockServerWith(t, serverOptions{h2: true})
@@ -292,21 +286,7 @@ func TestProtocolsThroughProxy(t *testing.T) {
 }
 
 func TestH2WithoutExtendedConnect(t *testing.T) {
-	// The HTTP/2 server only reads http2xconnect when the program starts,
-	// so this test runs in a subprocess without Extended CONNECT.
-	const env = "WSSCLIENT_TEST_NO_XCONNECT"
-	if os.Getenv(env) == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestH2WithoutExtendedConnect$", "-test.v")
-		cmd.Env = append(os.Environ(), env+"=1", "GODEBUG=http2xconnect=0")
-		out, err := cmd.CombinedOutput()
-		t.Logf("Subprocess output:\n%s", out)
-		if err != nil {
-			t.Fatalf("Subprocess: %v", err)
-		}
-		return
-	}
-
-	m := newMockServerWith(t, serverOptions{h2: true})
+	m := newMockServerWith(t, serverOptions{h2: true, h2NoXConnect: true})
 	// The default protocols fall back to HTTP/1.1.
 	r := m.run(t, t.TempDir(), m.wsURL("/open"))
 	if r.err != nil {
