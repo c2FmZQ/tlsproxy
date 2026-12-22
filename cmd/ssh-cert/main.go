@@ -40,6 +40,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -100,11 +101,20 @@ func defaultApp() *app {
 }
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	// Restore the default signal behavior after the first signal, so that a
+	// second one stops the program even if something is slow to notice ctx.
+	context.AfterFunc(ctx, stop)
 
 	a := defaultApp()
 	if err := a.run(ctx, os.Args[1:]); err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			// The terminal's cursor is usually in the middle of a line, e.g.
+			// after a prompt or the echo of ^C.
+			fmt.Fprintf(os.Stderr, "\nInterrupted\n")
+			os.Exit(1)
+		}
 		fmt.Fprintf(os.Stderr, "ERR: %v\n", err)
 		os.Exit(1)
 	}
@@ -382,7 +392,7 @@ func (a *app) runConfig(ctx context.Context, defaultPath string, args []string) 
 	}
 
 	if nonMetaFlags == 0 && fs.NArg() == 0 {
-		if err := a.promptConfig(cfg); err != nil {
+		if err := a.promptConfig(ctx, cfg); err != nil {
 			return err
 		}
 	} else {
@@ -535,7 +545,31 @@ func (a *app) runConfig(ctx context.Context, defaultPath string, args []string) 
 	return nil
 }
 
-func (a *app) promptConfig(cfg *Config) error {
+// readLine reads one line from r. It returns early with ctx's error when ctx
+// is cancelled. The read itself can't be interrupted, so it is then left
+// behind and r must not be used again.
+func readLine(ctx context.Context, r *bufio.Reader) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := r.ReadString('\n')
+		ch <- result{line, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		return res.line, res.err
+	}
+}
+
+func (a *app) promptConfig(ctx context.Context, cfg *Config) error {
 	r := bufio.NewReader(a.stdin)
 	prompt := func(label, def string) (string, error) {
 		if def != "" {
@@ -543,7 +577,7 @@ func (a *app) promptConfig(cfg *Config) error {
 		} else {
 			fmt.Fprintf(a.stdout, "%s: ", label)
 		}
-		line, err := r.ReadString('\n')
+		line, err := readLine(ctx, r)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return "", err
 		}

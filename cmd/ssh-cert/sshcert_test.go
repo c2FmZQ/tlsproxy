@@ -29,6 +29,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -600,6 +601,53 @@ func TestInteractiveConfig(t *testing.T) {
 	}
 	if cfg.DeviceAuthEndpoint != mock.server.URL+"/device/authorization" {
 		t.Errorf("DeviceAuthEndpoint = %q", cfg.DeviceAuthEndpoint)
+	}
+}
+
+func TestInteractiveConfigInterrupted(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	// stdin never has anything to read, like a terminal where nothing is
+	// typed.
+	stdinR, stdinW := io.Pipe()
+	defer stdinW.Close()
+	// The first prompt tells the test that the command is waiting for input.
+	stdoutR, stdoutW := io.Pipe()
+	defer stdoutR.Close()
+
+	a := &app{
+		stdin:  stdinR,
+		stdout: stdoutW,
+		stderr: io.Discard,
+		now:    time.Now,
+		newClient: func(*Config) (*http.Client, error) {
+			return nil, errors.New("unexpected newClient call")
+		},
+		getenv: func(string) string { return "" },
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- a.run(ctx, []string{"config", "-config", cfgPath})
+	}()
+
+	if _, err := stdoutR.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("read prompt: %v", err)
+	}
+	go io.Copy(io.Discard, stdoutR)
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("run() = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("config did not return after ctx was cancelled")
+	}
+	if _, err := os.Stat(cfgPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("config file exists after interruption: %v", err)
 	}
 }
 

@@ -1,5 +1,12 @@
 # TLSPROXY Release Notes
 
+## next
+
+### :wrench: Bug fixes
+
+* `ssh-cert config` ignored Ctrl-C while it waited for an answer to one of its interactive prompts. It now stops
+  right away, without saving anything. `ssh-cert` also stops cleanly on SIGTERM and SIGHUP.
+
 ## v0.30.0
 
 ### :warning: Breaking changes
